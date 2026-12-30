@@ -1,0 +1,3792 @@
+#!/usr/bin/env python3
+"""wtm — Self-contained, flicker-free Git worktree TUI manager."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import curses
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import locale
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+
+# ---------------------------------------------------------------------------
+# Git & filesystem helpers
+# ---------------------------------------------------------------------------
+
+
+def run_cmd(
+    args: Sequence[str],
+    cwd: Optional[Path] = None,
+    *,
+    capture: bool = True,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        list(args),
+        cwd=cwd,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def git(anchor: Path, args: Sequence[str]) -> subprocess.CompletedProcess:
+    return run_cmd(["git", "-C", str(anchor), *args], capture=True)
+
+
+def cmd_error(result: subprocess.CompletedProcess) -> str:
+    text = (result.stderr or result.stdout or "").strip()
+    if not text:
+        return f"git exited with status {result.returncode}"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines[-4:])
+
+
+def find_anchor(start: Path) -> Optional[Path]:
+    cur = start.resolve()
+    while True:
+        candidate = cur / ".anchor"
+        if candidate.is_dir():
+            return candidate
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+
+
+def wt_base_dir(project_root: Path) -> Path:
+    return project_root / ".base"
+
+
+def copy_base_files(worktree: Path, project_root: Path) -> List[str]:
+    """Copy project-local <root>/.base/ template files/dirs/symlinks without following symlinks."""
+    base = wt_base_dir(project_root)
+    copied: List[str] = []
+    if not base.is_dir():
+        return copied
+    for entry in sorted(base.iterdir(), key=lambda p: p.name):
+        dest = worktree / entry.name
+        if entry.is_symlink():
+            if dest.exists() or dest.is_symlink():
+                if dest.is_dir() and not dest.is_symlink():
+                    shutil.rmtree(dest)
+                else:
+                    dest.unlink()
+            dest.symlink_to(os.readlink(entry))
+            copied.append(entry.name)
+        elif entry.is_dir():
+            shutil.copytree(entry, dest, symlinks=True, dirs_exist_ok=True)
+            copied.append(entry.name + "/")
+        else:
+            shutil.copy2(entry, dest, follow_symlinks=False)
+            copied.append(entry.name)
+    return copied
+
+
+def remove_base_files(worktree: Path, project_root: Path) -> List[str]:
+    """Remove project-local <root>/.base/ template entries from worktree without following symlinks."""
+    base = wt_base_dir(project_root)
+    removed: List[str] = []
+    if not base.is_dir():
+        return removed
+    for entry in sorted(base.iterdir(), key=lambda p: p.name):
+        target = worktree / entry.name
+        if target.is_symlink() or target.is_file():
+            target.unlink(missing_ok=True)
+            removed.append(entry.name)
+        elif target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            removed.append(entry.name + "/")
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# Data model & Git backend
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Worktree:
+    index: int
+    path: Path
+    rel_path: str
+    branch: str
+    head: str
+    short_head: str
+    detached: bool
+    is_anchor: bool
+    is_current: bool
+    upstream: str
+    remote_state: str  # anchor | detached | on_remote | gone_merged | gone | merged_local | local
+    remote_label: str
+    sync: str
+    changes: str
+    is_dirty: bool
+    merged: bool
+    last_subject: str
+    last_date: str
+
+
+class WorktreeRepo:
+    def __init__(self, anchor: Path) -> None:
+        self.anchor = anchor.resolve()
+        self.root = self.anchor.parent
+        self.remote = self._detect_remote()
+        self.default_branch = self._detect_default_branch()
+        self.worktrees: List[Worktree] = []
+        self.last_fetch_time: Optional[str] = None
+        self.last_fetch_error: Optional[str] = None
+
+    def _detect_remote(self) -> str:
+        res = git(self.anchor, ["remote"])
+        remotes = [r.strip() for r in res.stdout.splitlines() if r.strip()]
+        if "origin" in remotes:
+            return "origin"
+        return remotes[0] if remotes else ""
+
+    def _ref_exists(self, ref: str) -> bool:
+        return git(self.anchor, ["show-ref", "--verify", "--quiet", ref]).returncode == 0
+
+    def _detect_default_branch(self) -> str:
+        if not self.remote:
+            return ""
+        sym = git(
+            self.anchor,
+            ["symbolic-ref", "--quiet", "--short", f"refs/remotes/{self.remote}/HEAD"],
+        ).stdout.strip()
+        if sym.startswith(f"{self.remote}/"):
+            return sym[len(self.remote) + 1 :]
+        for cand in ("main", "master"):
+            if self._ref_exists(f"refs/remotes/{self.remote}/{cand}"):
+                return cand
+        return ""
+
+    def fetch_all(self) -> Tuple[bool, str]:
+        if not self.remote:
+            self.last_fetch_error = "No remote configured"
+            return False, self.last_fetch_error
+        res = git(self.anchor, ["fetch", "--all", "--prune", "--prune-tags"])
+        self.default_branch = self._detect_default_branch()
+        if res.returncode == 0:
+            self.last_fetch_time = datetime.now().strftime("%H:%M:%S")
+            self.last_fetch_error = None
+            return True, f"Fetched & pruned at {self.last_fetch_time}"
+        self.last_fetch_error = cmd_error(res).splitlines()[-1]
+        return False, self.last_fetch_error
+
+    def list_candidate_branches(self) -> List[str]:
+        seen = set()
+        out: List[str] = []
+        r1 = git(self.anchor, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])
+        r2 = git(self.anchor, ["for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes"])
+        for line in (r1.stdout + "\n" + r2.stdout).splitlines():
+            name = line.strip()
+            if name and name != "HEAD" and name not in seen:
+                seen.add(name)
+                out.append(name)
+        return sorted(out)
+
+    def _current_symlink_target(self) -> Optional[Path]:
+        link = self.root / "current"
+        if link.is_symlink():
+            try:
+                return link.resolve()
+            except OSError:
+                return None
+        return None
+
+    def _parse_porcelain(self) -> List[Dict[str, str]]:
+        out = git(self.anchor, ["worktree", "list", "--porcelain"]).stdout
+        items: List[Dict[str, str]] = []
+        cur: Dict[str, str] = {}
+        for line in out.splitlines() + [""]:
+            if not line:
+                if cur:
+                    items.append(cur)
+                    cur = {}
+                continue
+            key, _, val = line.partition(" ")
+            if key == "detached":
+                cur["detached"] = "1"
+            elif key in {"worktree", "HEAD", "branch"}:
+                cur[key] = val
+        return items
+
+    def _branch_metadata(self) -> Dict[str, Dict[str, str]]:
+        fmt = "%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:relative)\t%(subject)"
+        res = git(self.anchor, ["for-each-ref", f"--format={fmt}", "refs/heads"])
+        meta: Dict[str, Dict[str, str]] = {}
+        for line in res.stdout.splitlines():
+            parts = line.split("\t", 4)
+            if len(parts) < 5:
+                continue
+            meta[parts[0]] = {
+                "upstream": parts[1],
+                "track": parts[2],
+                "date": parts[3],
+                "subject": parts[4],
+            }
+        return meta
+
+    def _remote_branches(self) -> set:
+        if not self.remote:
+            return set()
+        prefix = f"refs/remotes/{self.remote}/"
+        res = git(self.anchor, ["for-each-ref", "--format=%(refname)", prefix])
+        return {
+            ln[len(prefix) :].strip()
+            for ln in res.stdout.splitlines()
+            if ln.startswith(prefix) and not ln.endswith("/HEAD")
+        }
+
+    def _merged_branches(self) -> set:
+        if not self.remote or not self.default_branch:
+            return set()
+        target = f"{self.remote}/{self.default_branch}"
+        res = git(self.anchor, ["branch", "--merged", target, "--format=%(refname:short)"])
+        if res.returncode != 0:
+            return set()
+        return {ln.strip() for ln in res.stdout.splitlines() if ln.strip()}
+
+    @staticmethod
+    def _parse_track_sync(track: str, upstream: str) -> str:
+        if not upstream:
+            return "-"
+        if not track:
+            return "≡"
+        if "gone" in track:
+            return "gone"
+        ahead = 0
+        behind = 0
+        inner = track.strip("[]")
+        for token in inner.split(","):
+            token = token.strip()
+            if token.startswith("ahead "):
+                try:
+                    ahead = int(token.split()[1])
+                except (IndexError, ValueError):
+                    pass
+            elif token.startswith("behind "):
+                try:
+                    behind = int(token.split()[1])
+                except (IndexError, ValueError):
+                    pass
+        parts: List[str] = []
+        if ahead:
+            parts.append(f"↑{ahead}")
+        if behind:
+            parts.append(f"↓{behind}")
+        return " ".join(parts) if parts else "≡"
+
+    @staticmethod
+    def _worktree_status(path: Path) -> Tuple[str, bool]:
+        if not path.exists():
+            return "missing", True
+        res = run_cmd(
+            ["git", "-C", str(path), "status", "--porcelain", "--untracked-files=normal"],
+            capture=True,
+        )
+        if res.returncode != 0:
+            return "error", True
+        lines = [ln for ln in res.stdout.splitlines() if ln]
+        if not lines:
+            return "clean", False
+        staged = sum(1 for ln in lines if ln[0] not in {" ", "?"})
+        unstaged = sum(1 for ln in lines if len(ln) > 1 and ln[1] not in {" ", "?"})
+        untracked = sum(1 for ln in lines if ln.startswith("??"))
+        parts: List[str] = []
+        if staged:
+            parts.append(f"+{staged}")
+        if unstaged:
+            parts.append(f"~{unstaged}")
+        if untracked:
+            parts.append(f"?{untracked}")
+        return " ".join(parts), True
+
+    def refresh(self) -> None:
+        self.remote = self._detect_remote()
+        self.default_branch = self._detect_default_branch()
+        records = self._parse_porcelain()
+        branch_meta = self._branch_metadata()
+        remote_set = self._remote_branches()
+        merged_set = self._merged_branches()
+        current_target = self._current_symlink_target()
+
+        non_anchor_paths = [
+            Path(r["worktree"])
+            for r in records
+            if Path(r["worktree"]).resolve() != self.anchor
+        ]
+        status_map: Dict[Path, Tuple[str, bool]] = {}
+        if non_anchor_paths:
+            max_workers = min(8, len(non_anchor_paths))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {pool.submit(self._worktree_status, p): p for p in non_anchor_paths}
+                for fut, p in futures.items():
+                    try:
+                        status_map[p] = fut.result()
+                    except Exception:
+                        status_map[p] = ("error", True)
+
+        items: List[Worktree] = []
+        for idx, rec in enumerate(records, start=1):
+            path = Path(rec["worktree"])
+            resolved = path.resolve()
+            is_anchor = resolved == self.anchor
+            is_current = current_target is not None and resolved == current_target
+            head = rec.get("HEAD", "")
+            short_head = head[:8] if head else "-"
+            branch_ref = rec.get("branch", "")
+            branch = branch_ref.removeprefix("refs/heads/") if branch_ref else ""
+            detached = bool(rec.get("detached")) or not branch
+
+            meta = branch_meta.get(branch, {})
+            upstream = meta.get("upstream", "")
+            track = meta.get("track", "")
+            last_subject = meta.get("subject", "")
+            last_date = meta.get("date", "")
+            merged = bool(branch) and branch in merged_set
+
+            if is_anchor:
+                remote_state = "anchor"
+                remote_label = "◆ anchor"
+                sync = "-"
+                changes, is_dirty = "n/a", False
+            elif detached:
+                remote_state = "detached"
+                remote_label = "◇ detached"
+                sync = "-"
+                changes, is_dirty = status_map.get(path, ("clean", False))
+            else:
+                changes, is_dirty = status_map.get(path, ("clean", False))
+                sync = self._parse_track_sync(track, upstream)
+                track_gone = "gone" in track
+                on_remote = branch in remote_set
+
+                if track_gone:
+                    if merged:
+                        remote_state = "gone_merged"
+                        remote_label = "✖ GONE·mrg"
+                    else:
+                        remote_state = "gone"
+                        remote_label = "✖ GONE"
+                elif on_remote:
+                    remote_state = "on_remote"
+                    remote_label = "● remote"
+                elif merged and branch != self.default_branch:
+                    remote_state = "merged_local"
+                    remote_label = "✓ merged"
+                else:
+                    remote_state = "local"
+                    remote_label = "○ local"
+
+            try:
+                rel_path = "." if is_anchor else str(path.relative_to(self.root))
+            except ValueError:
+                rel_path = str(path)
+
+            items.append(
+                Worktree(
+                    index=idx,
+                    path=path,
+                    rel_path=rel_path,
+                    branch=branch or "(detached)",
+                    head=head,
+                    short_head=short_head,
+                    detached=detached,
+                    is_anchor=is_anchor,
+                    is_current=is_current,
+                    upstream=upstream,
+                    remote_state=remote_state,
+                    remote_label=remote_label,
+                    sync=sync,
+                    changes=changes,
+                    is_dirty=is_dirty,
+                    merged=merged,
+                    last_subject=last_subject,
+                    last_date=last_date,
+                )
+            )
+        self.worktrees = items
+
+    def add_worktree(self, branch: str, start_point: str = "") -> Tuple[bool, str]:
+        branch = branch.strip()
+        start = start_point.strip()
+        if not branch:
+            return False, "Branch name cannot be empty."
+        target = self.root / branch
+        if target.exists():
+            return False, f"Target path already exists:\n{target}"
+
+        if not start and self.remote and self.default_branch:
+            start = f"{self.remote}/{self.default_branch}"
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        git(self.anchor, ["switch", "--detach"])
+
+        if self._ref_exists(f"refs/heads/{branch}"):
+            res = git(self.anchor, ["worktree", "add", str(target), branch])
+        elif self.remote and self._ref_exists(f"refs/remotes/{self.remote}/{branch}"):
+            res = git(
+                self.anchor,
+                ["worktree", "add", "-b", branch, str(target), f"{self.remote}/{branch}"],
+            )
+        elif start:
+            res = git(self.anchor, ["worktree", "add", "-b", branch, str(target), start])
+        else:
+            res = git(self.anchor, ["worktree", "add", "-b", branch, str(target)])
+
+        if res.returncode != 0:
+            return False, cmd_error(res)
+
+        if self.remote and self._ref_exists(f"refs/remotes/{self.remote}/{branch}"):
+            git(target, ["branch", "--set-upstream-to", f"{self.remote}/{branch}", branch])
+
+        copied = copy_base_files(target, self.root)
+        msg = f"Created worktree '{branch}' at {target.relative_to(self.root)}"
+        if copied:
+            msg += f" (+{len(copied)} base item{'s' if len(copied) != 1 else ''})"
+        return True, msg
+
+    def remove_worktree(
+        self,
+        wt: Worktree,
+        *,
+        force: bool = False,
+        branch_mode: str = "keep",  # keep | local | all
+    ) -> Tuple[bool, str, bool]:
+        """Returns (ok, message, can_retry_force)."""
+        if wt.is_anchor:
+            return False, "The .anchor directory cannot be removed.", False
+
+        remove_base_files(wt.path, self.root)
+        cmd = ["worktree", "remove"]
+        if force:
+            cmd.append("--force")
+        cmd.append(str(wt.path))
+
+        res = git(self.anchor, cmd)
+        if res.returncode != 0:
+            err = cmd_error(res)
+            can_force = not force and (
+                "modified or untracked" in err.lower()
+                or "use --force" in err.lower()
+                or "contains modified" in err.lower()
+            )
+            return False, err, can_force
+
+        notes = [f"Removed worktree {wt.rel_path}"]
+        branch = "" if wt.detached else wt.branch
+        if branch and branch_mode in {"local", "all"}:
+            d = git(self.anchor, ["branch", "-d", branch])
+            if d.returncode != 0:
+                d = git(self.anchor, ["branch", "-D", branch])
+            if d.returncode == 0:
+                notes.append(f"Deleted local branch '{branch}'")
+            else:
+                notes.append(f"Could not delete local branch: {cmd_error(d)}")
+
+        if branch and branch_mode == "all" and self.remote:
+            p = git(self.anchor, ["push", self.remote, "--delete", branch])
+            if p.returncode == 0:
+                notes.append(f"Deleted remote branch '{self.remote}/{branch}'")
+            else:
+                notes.append(f"Remote delete skipped/failed: {cmd_error(p)}")
+
+        return True, "\n".join(notes), False
+
+    def link_current(self, wt: Worktree) -> Tuple[bool, str]:
+        if wt.is_anchor:
+            return False, "Cannot point 'current' symlink to .anchor."
+        link = self.root / "current"
+        try:
+            if link.exists() or link.is_symlink():
+                link.unlink()
+            link.symlink_to(wt.path)
+            return True, f"Linked current -> {wt.rel_path}"
+        except OSError as exc:
+            return False, f"Failed to update symlink: {exc}"
+
+    def set_upstream(self, wt: Worktree, upstream_ref: str) -> Tuple[bool, str]:
+        if wt.is_anchor or wt.detached:
+            return False, "Cannot set upstream on a detached worktree."
+        upstream_ref = upstream_ref.strip()
+        if not upstream_ref:
+            return False, "Upstream ref cannot be empty."
+        res = git(wt.path, ["branch", f"--set-upstream-to={upstream_ref}", wt.branch])
+        if res.returncode == 0:
+            return True, f"Upstream for '{wt.branch}' set to '{upstream_ref}'"
+        return False, cmd_error(res)
+
+    def prune_metadata(self) -> Tuple[bool, str]:
+        res = git(self.anchor, ["worktree", "prune", "--verbose"])
+        out = (res.stdout + "\n" + res.stderr).strip()
+        if res.returncode != 0:
+            return False, cmd_error(res)
+        return True, out or "No stale worktree metadata found."
+
+    def pull_worktree(self, wt: Worktree) -> Tuple[bool, str]:
+        if wt.is_anchor or wt.detached:
+            return False, "Cannot git pull on anchor or detached worktree."
+        if not wt.path.exists():
+            return False, f"Worktree path missing: {wt.path}"
+        res = run_cmd(["git", "-C", str(wt.path), "pull"], capture=True)
+        out = (res.stdout + "\n" + res.stderr).strip()
+        if res.returncode == 0:
+            return True, out or "Already up to date."
+        return False, out or cmd_error(res)
+
+    def merge_from_default(self, wt: Worktree) -> Tuple[bool, str]:
+        if wt.is_anchor or wt.detached:
+            return False, "Cannot merge into anchor or detached worktree."
+        if not wt.path.exists():
+            return False, f"Worktree path missing: {wt.path}"
+        if not self.default_branch:
+            return False, "Could not determine default branch (master/main)."
+        target = f"{self.remote}/{self.default_branch}" if self.remote else self.default_branch
+        if wt.branch == self.default_branch and not self.remote:
+            return False, f"Already on '{self.default_branch}'."
+        res = run_cmd(["git", "-C", str(wt.path), "merge", target], capture=True)
+        out = (res.stdout + "\n" + res.stderr).strip()
+        if res.returncode == 0:
+            return True, out or f"Merged {target} into {wt.branch}."
+        return False, out or cmd_error(res)
+
+    def commit_worktree(self, wt: Worktree, message: str, *, stage_all: bool = True) -> Tuple[bool, str]:
+        if wt.is_anchor or not wt.path.exists():
+            return False, "Cannot commit in this worktree."
+        message = message.strip()
+        if not message:
+            return False, "Commit message cannot be empty."
+        if stage_all:
+            add_res = run_cmd(["git", "-C", str(wt.path), "add", "-A"], capture=True)
+            if add_res.returncode != 0:
+                return False, f"git add -A failed:\n{cmd_error(add_res)}"
+        res = run_cmd(["git", "-C", str(wt.path), "commit", "-m", message], capture=True)
+        out = (res.stdout + "\n" + res.stderr).strip()
+        if res.returncode == 0:
+            return True, out or "Committed successfully."
+        return False, out or cmd_error(res)
+
+    def toggle_stage_file(self, wt: Worktree, xy: str, rel_file: str) -> Tuple[bool, str]:
+        if wt.is_anchor or not wt.path.exists():
+            return False, "Invalid worktree."
+        # If staged (X not space and not '?'), unstage; otherwise stage
+        if len(xy) >= 1 and xy[0] not in {" ", "?"}:
+            res = run_cmd(["git", "-C", str(wt.path), "reset", "HEAD", "--", rel_file], capture=True)
+            action = "Unstaged"
+        else:
+            res = run_cmd(["git", "-C", str(wt.path), "add", "--", rel_file], capture=True)
+            action = "Staged"
+        if res.returncode == 0:
+            return True, f"{action} {rel_file}"
+        return False, cmd_error(res)
+
+    def revert_file(self, wt: Worktree, xy: str, rel_file: str) -> Tuple[bool, str]:
+        """Revert/reset uncommitted changes for a single file (tracked or untracked)."""
+        if wt.is_anchor or not wt.path.exists():
+            return False, "Invalid worktree."
+        target = wt.path / rel_file
+        if xy == "??":
+            try:
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                elif target.is_dir():
+                    shutil.rmtree(target)
+                return True, f"Deleted untracked '{rel_file}'"
+            except OSError as exc:
+                return False, f"Failed to remove '{rel_file}': {exc}"
+
+        # Unstage first if there are staged changes
+        if len(xy) >= 1 and xy[0] not in {" ", "?"}:
+            unstage = run_cmd(["git", "-C", str(wt.path), "reset", "HEAD", "--", rel_file], capture=True)
+            if unstage.returncode != 0:
+                return False, cmd_error(unstage)
+
+        # If file was newly added (not in HEAD), delete it from working tree
+        in_head = run_cmd(["git", "-C", str(wt.path), "cat-file", "-e", f"HEAD:{rel_file}"], capture=True)
+        if in_head.returncode != 0:
+            try:
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                elif target.is_dir():
+                    shutil.rmtree(target)
+                return True, f"Reverted newly added '{rel_file}'"
+            except OSError as exc:
+                return False, f"Unstaged but failed to delete '{rel_file}': {exc}"
+
+        # Tracked file in HEAD: restore working tree copy from HEAD
+        res = run_cmd(["git", "-C", str(wt.path), "checkout", "HEAD", "--", rel_file], capture=True)
+        if res.returncode == 0:
+            return True, f"Reverted '{rel_file}' to HEAD"
+        return False, cmd_error(res)
+
+    def file_diff(self, wt: Worktree, xy: str, rel_file: str) -> str:
+        if wt.is_anchor or not wt.path.exists():
+            return "(no diff available)"
+        if xy == "??":
+            fp = wt.path / rel_file
+            if fp.is_dir():
+                return f"(untracked directory: {rel_file})"
+            try:
+                content = fp.read_text(errors="replace")
+                lines = content.splitlines()[:200]
+                return "\n".join(f"+ {ln}" for ln in lines) or "(empty file)"
+            except OSError as exc:
+                return f"(could not read file: {exc})"
+        parts: List[str] = []
+        staged = run_cmd(["git", "-C", str(wt.path), "diff", "--cached", "--", rel_file], capture=True)
+        if staged.stdout.strip():
+            parts.append("=== Staged diff ===\n" + staged.stdout.strip())
+        unstaged = run_cmd(["git", "-C", str(wt.path), "diff", "--", rel_file], capture=True)
+        if unstaged.stdout.strip():
+            parts.append("=== Unstaged diff ===\n" + unstaged.stdout.strip())
+        return "\n\n".join(parts) if parts else "(no textual diff)"
+
+    def detail_snapshot(self, wt: Worktree) -> Dict[str, object]:
+        base = wt.path if wt.path.exists() else self.anchor
+        log_res = run_cmd(
+            ["git", "-C", str(base), "log", "-1", "--format=%H%n%an%n%cr%n%s", wt.head or "HEAD"],
+            capture=True,
+        )
+        log_lines = log_res.stdout.splitlines() if log_res.returncode == 0 else []
+
+        recent_res = run_cmd(
+            ["git", "-C", str(base), "log", "-n", "12", "--format=%h\t%cr\t%an\t%s", wt.head or "HEAD"],
+            capture=True,
+        )
+        recent_commits: List[Tuple[str, str, str, str]] = []
+        if recent_res.returncode == 0:
+            for ln in recent_res.stdout.splitlines():
+                p = ln.split("\t", 3)
+                if len(p) == 4:
+                    recent_commits.append((p[0], p[1], p[2], p[3]))
+
+        changed_files: List[Tuple[str, str]] = []
+        if not wt.is_anchor and wt.path.exists():
+            st = run_cmd(
+                ["git", "-C", str(wt.path), "status", "--porcelain", "--untracked-files=normal"],
+                capture=True,
+            )
+            if st.returncode == 0:
+                for ln in st.stdout.splitlines():
+                    if len(ln) >= 4:
+                        xy = ln[:2]
+                        fname = ln[3:]
+                        if " -> " in fname:
+                            fname = fname.split(" -> ", 1)[1]
+                        changed_files.append((xy, fname))
+
+        return {
+            "commit": log_lines[0] if len(log_lines) > 0 else wt.head,
+            "author": log_lines[1] if len(log_lines) > 1 else "-",
+            "date": log_lines[2] if len(log_lines) > 2 else wt.last_date or "-",
+            "subject": log_lines[3] if len(log_lines) > 3 else wt.last_subject or "-",
+            "recent_commits": recent_commits,
+            "changed_files": changed_files,
+        }
+
+    def git_graph_rows(
+        self,
+        wt: Worktree,
+        *,
+        scope: str = "branch+default",  # branch+default | branch | all
+        limit: int = 250,
+    ) -> List[Dict[str, object]]:
+        """Build a GitKraken-style vertical-lane graph with 90° rounded bends and persistent branch colors."""
+        base = wt.path if wt.path.exists() else self.anchor
+        args = [
+            "git",
+            "-C",
+            str(base),
+            "log",
+            "--topo-order",
+            f"-n{limit}",
+            "--format=%H%x1f%P%x1f%h%x1f%D%x1f%an%x1f%cr%x1f%s",
+        ]
+        if scope == "all":
+            args.append("--all")
+        elif scope == "branch+default":
+            refs = ["HEAD"]
+            if self.remote and self.default_branch:
+                cand = f"{self.remote}/{self.default_branch}"
+                if self._ref_exists(f"refs/remotes/{cand}"):
+                    refs.append(cand)
+            elif self.default_branch and self._ref_exists(f"refs/heads/{self.default_branch}"):
+                refs.append(self.default_branch)
+            if wt.upstream and self._ref_exists(f"refs/remotes/{wt.upstream}"):
+                if wt.upstream not in refs:
+                    refs.append(wt.upstream)
+            args.extend(refs)
+        else:
+            args.append("HEAD")
+
+        res = run_cmd(args, capture=True)
+        if res.returncode != 0:
+            return []
+
+        lanes: List[Optional[Tuple[str, int]]] = []  # (expected_sha, color_idx)
+        next_color = 0
+        num_colors = len(LANE_PAIRS)
+        rows: List[Dict[str, object]] = []
+
+        def alloc_lane(expected_sha: str, color_idx: int, prefer_near: int = 0) -> int:
+            free = [i for i, v in enumerate(lanes) if v is None]
+            if free:
+                idx = min(free, key=lambda i: (abs(i - prefer_near), i))
+                lanes[idx] = (expected_sha, color_idx)
+                return idx
+            lanes.append((expected_sha, color_idx))
+            return len(lanes) - 1
+
+        def trim_lanes() -> None:
+            while lanes and lanes[-1] is None:
+                lanes.pop()
+
+        for raw in res.stdout.splitlines():
+            parts = raw.split("\x1f", 6)
+            if len(parts) < 7:
+                continue
+            sha, parents_str, short, refs, author, rel_date, subject = parts
+            parents = [p for p in parents_str.split() if p]
+
+            matches = [i for i, v in enumerate(lanes) if v is not None and v[0] == sha]
+            if matches:
+                col = matches[0]
+                color = lanes[col][1]  # type: ignore[index]
+                converge = matches[1:]
+            else:
+                color = next_color % num_colors
+                next_color += 1
+                col = alloc_lane(sha, color, prefer_near=0)
+                converge = []
+
+            # 1) Commit row: each active lane draws │ in its own color, commit draws ● / ◆
+            width = max(len(lanes), col + 1) * 2
+            cells: List[Tuple[str, int]] = [(" ", -1)] * width
+            for i, v in enumerate(lanes):
+                if v is not None:
+                    cells[2 * i] = ("│", v[1])
+            for c_idx in converge:
+                c_col = lanes[c_idx][1] if lanes[c_idx] is not None else color
+                cells[2 * c_idx] = ("╯", c_col)
+                for x in range(2 * col + 1, 2 * c_idx):
+                    if cells[x][0] == " ":
+                        cells[x] = ("─", c_col)
+                    else:
+                        cells[x] = ("┼", cells[x][1])
+                lanes[c_idx] = None
+
+            node_char = "◆" if len(parents) > 1 else "●"
+            cells[2 * col] = (node_char, color)
+            # Trim trailing blank cells
+            while cells and cells[-1][0] == " ":
+                cells.pop()
+
+            rows.append(
+                {
+                    "cells": cells,
+                    "sha": sha,
+                    "short": short,
+                    "refs": refs,
+                    "author": author,
+                    "date": rel_date,
+                    "subject": subject,
+                }
+            )
+
+            # 2) Update lanes for parents; emit a single clean 90° bend row if branching/merging
+            lanes[col] = None
+            bends: List[Tuple[int, int, int, str]] = []  # (src, dst, bend_color, kind)
+
+            if not parents:
+                trim_lanes()
+                continue
+
+            p0 = parents[0]
+            existing_p0 = [i for i, v in enumerate(lanes) if v is not None and v[0] == p0]
+            if existing_p0:
+                bends.append((col, existing_p0[0], color, "join"))
+            else:
+                lanes[col] = (p0, color)
+
+            for pk in parents[1:]:
+                existing_pk = [i for i, v in enumerate(lanes) if v is not None and v[0] == pk]
+                if existing_pk:
+                    t_col = existing_pk[0]
+                    t_color = lanes[t_col][1] if lanes[t_col] is not None else color
+                    bends.append((col, t_col, t_color, "fork_existing"))
+                else:
+                    p_color = next_color % num_colors
+                    next_color += 1
+                    t_col = alloc_lane(pk, p_color, prefer_near=col + 1)
+                    bends.append((col, t_col, p_color, "fork_new"))
+
+            if bends:
+                max_c = max(len(lanes), col + 1, max(max(a, b) for a, b, _, _ in bends) + 1)
+                b_cells: List[Tuple[str, int]] = [(" ", -1)] * (max_c * 2)
+                for i, v in enumerate(lanes):
+                    if v is not None:
+                        b_cells[2 * i] = ("│", v[1])
+
+                for src, dst, b_col, kind in bends:
+                    lo, hi = min(src, dst), max(src, dst)
+                    for x in range(2 * lo + 1, 2 * hi):
+                        if b_cells[x][0] == " ":
+                            b_cells[x] = ("─", b_col)
+                        else:
+                            b_cells[x] = ("┼", b_cells[x][1])
+
+                    src_continues = src < len(lanes) and lanes[src] is not None
+                    if kind == "join":
+                        b_cells[2 * src] = ("╯" if src > dst else "╰", b_col)
+                        b_cells[2 * dst] = ("├" if src > dst else "┤", lanes[dst][1] if dst < len(lanes) and lanes[dst] else b_col)
+                    elif kind == "fork_new":
+                        if src_continues:
+                            b_cells[2 * src] = ("├" if dst > src else "┤", lanes[src][1] if lanes[src] else b_col)
+                        else:
+                            b_cells[2 * src] = ("╰" if dst > src else "╯", b_col)
+                        b_cells[2 * dst] = ("╮" if dst > src else "╭", b_col)
+                    else:  # fork_existing
+                        if src_continues:
+                            b_cells[2 * src] = ("├" if dst > src else "┤", lanes[src][1] if lanes[src] else b_col)
+                        else:
+                            b_cells[2 * src] = ("╰" if dst > src else "╯", b_col)
+                        b_cells[2 * dst] = ("┤" if dst > src else "├", lanes[dst][1] if dst < len(lanes) and lanes[dst] else b_col)
+
+                while b_cells and b_cells[-1][0] == " ":
+                    b_cells.pop()
+                rows.append(
+                    {
+                        "cells": b_cells,
+                        "sha": "",
+                        "short": "",
+                        "refs": "",
+                        "author": "",
+                        "date": "",
+                        "subject": "",
+                    }
+                )
+
+            trim_lanes()
+
+        return rows
+
+    def commit_stat(self, wt: Worktree, sha: str) -> List[str]:
+        base = wt.path if wt.path.exists() else self.anchor
+        res = run_cmd(
+            ["git", "-C", str(base), "show", "--stat", "--format=%H%n%an <%ae>%n%ad (%cr)%n%s", "--date=short", sha],
+            capture=True,
+        )
+        if res.returncode != 0:
+            return [cmd_error(res)]
+        return res.stdout.splitlines()
+
+    def commit_patch(self, wt: Worktree, sha: str) -> str:
+        base = wt.path if wt.path.exists() else self.anchor
+        res = run_cmd(["git", "-C", str(base), "show", "--stat", "--patch", sha], capture=True)
+        if res.returncode != 0:
+            return cmd_error(res)
+        return res.stdout or "(empty commit)"
+
+    def open_pr_check(self, wt: Worktree) -> Dict[str, str]:
+        """Query `gh` for an open PR whose head branch matches `wt.branch`."""
+        if wt.is_anchor or wt.detached or not self.remote:
+            return {"kind": "skip", "msg": "N/A"}
+        if not shutil.which("gh"):
+            return {"kind": "error", "msg": "gh CLI not installed"}
+        cwd = wt.path if wt.path.exists() else self.anchor
+        res = run_cmd(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--head",
+                wt.branch,
+                "--state",
+                "open",
+                "--limit",
+                "1",
+                "--json",
+                "number,title,url,isDraft,reviewDecision,baseRefName",
+            ],
+            cwd=cwd,
+            capture=True,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip().splitlines()
+            return {"kind": "error", "msg": err[-1] if err else "gh lookup failed"}
+        try:
+            items = json.loads(res.stdout or "[]")
+        except ValueError:
+            return {"kind": "error", "msg": "invalid gh output"}
+        if not items:
+            return {"kind": "none", "msg": "None"}
+        pr = items[0]
+        num = pr.get("number", "?")
+        title = pr.get("title", "")
+        url = pr.get("url", "")
+        is_draft = bool(pr.get("isDraft"))
+        review = pr.get("reviewDecision") or ""
+        base_ref = pr.get("baseRefName") or ""
+        draft_tag = "DRAFT · " if is_draft else ""
+        rev_map = {
+            "APPROVED": " ✔Approved",
+            "CHANGES_REQUESTED": " ✘ChangesReq",
+            "REVIEW_REQUIRED": " ◔ReviewReq",
+        }
+        rev_tag = rev_map.get(review, "")
+        return {
+            "kind": "draft" if is_draft else "open",
+            "msg": f"#{num} {draft_tag}{title}{rev_tag}",
+            "number": str(num),
+            "title": title,
+            "url": url,
+            "draft": "Yes" if is_draft else "No",
+            "review": review or "NONE",
+            "base": base_ref,
+        }
+
+    def live_remote_check(self, branch: str) -> Tuple[str, str]:
+        """Returns (status_kind, message): exists | missing | error."""
+        if not self.remote:
+            return "error", "No remote configured"
+        res = run_cmd(
+            [
+                "git",
+                "-C",
+                str(self.anchor),
+                "ls-remote",
+                "--exit-code",
+                "--heads",
+                self.remote,
+                f"refs/heads/{branch}",
+            ],
+            capture=True,
+        )
+        if res.returncode == 0:
+            sha = res.stdout.split()[0][:10] if res.stdout.split() else "?"
+            return "exists", f"Exists on {self.remote} ({sha})"
+        if res.returncode == 2:
+            return "missing", f"Deleted / not found on {self.remote}"
+        return "error", cmd_error(res).splitlines()[-1]
+
+    def inspect_details(self, wt: Worktree) -> Dict[str, object]:
+        log_res = run_cmd(
+            [
+                "git",
+                "-C",
+                str(wt.path if wt.path.exists() else self.anchor),
+                "log",
+                "-1",
+                "--format=%H%n%an%n%cr%n%s",
+                wt.head or "HEAD",
+            ],
+            capture=True,
+        )
+        log_lines = log_res.stdout.splitlines() if log_res.returncode == 0 else []
+        status_lines: List[str] = []
+        if not wt.is_anchor and wt.path.exists():
+            st = run_cmd(
+                ["git", "-C", str(wt.path), "status", "--short", "--untracked-files=normal"],
+                capture=True,
+            )
+            if st.returncode == 0:
+                status_lines = [ln for ln in st.stdout.splitlines() if ln][:12]
+        return {
+            "commit": log_lines[0] if len(log_lines) > 0 else wt.head,
+            "author": log_lines[1] if len(log_lines) > 1 else "-",
+            "date": log_lines[2] if len(log_lines) > 2 else wt.last_date or "-",
+            "subject": log_lines[3] if len(log_lines) > 3 else wt.last_subject or "-",
+            "status_lines": status_lines,
+        }
+
+
+def init_empty_project(root: Path, url: str, branch: str) -> Tuple[bool, str, Optional[Path]]:
+    anchor = root / ".anchor"
+    clone = run_cmd(["git", "clone", "--no-checkout", url, str(anchor)], capture=True)
+    if clone.returncode != 0:
+        shutil.rmtree(anchor, ignore_errors=True)
+        return False, f"Clone failed:\n{cmd_error(clone)}", None
+
+    git(anchor, ["switch", "--detach"])
+    fetch = git(anchor, ["fetch", "--all", "--prune", "--tags"])
+    if fetch.returncode != 0:
+        return False, f"Fetch failed:\n{cmd_error(fetch)}", None
+
+    remotes = [r.strip() for r in git(anchor, ["remote"]).stdout.splitlines() if r.strip()]
+    remote = "origin" if "origin" in remotes else (remotes[0] if remotes else "origin")
+
+    head_ref = git(
+        anchor,
+        ["symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"],
+    ).stdout.strip()
+    default_branch = head_ref.removeprefix(f"{remote}/") if head_ref else ""
+    if not default_branch:
+        for cand in ("main", "master"):
+            if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{cand}"]).returncode == 0:
+                default_branch = cand
+                break
+    default_branch = default_branch or "master"
+    chosen_branch = branch.strip() or default_branch
+    target = root / chosen_branch
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/heads/{chosen_branch}"]).returncode == 0:
+        res = git(anchor, ["worktree", "add", str(target), chosen_branch])
+    elif git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{chosen_branch}"]).returncode == 0:
+        res = git(anchor, ["worktree", "add", "-b", chosen_branch, str(target), f"{remote}/{chosen_branch}"])
+    else:
+        start = f"{remote}/{default_branch}"
+        res = git(anchor, ["worktree", "add", "-b", chosen_branch, str(target), start])
+
+    if res.returncode != 0:
+        return False, f"Worktree creation failed:\n{cmd_error(res)}", None
+
+    if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{chosen_branch}"]).returncode == 0:
+        git(target, ["branch", "--set-upstream-to", f"{remote}/{chosen_branch}", chosen_branch])
+
+    (root / ".base").mkdir(exist_ok=True)
+    copy_base_files(target, root)
+    return True, f"Initialized {root.name} with worktree '{chosen_branch}'", anchor
+
+
+# ---------------------------------------------------------------------------
+# Curses drawing primitives
+# ---------------------------------------------------------------------------
+
+C_HEADER = 1
+C_CMDBAR_KEY = 2
+C_CMDBAR_TXT = 3
+C_SELECTED = 4
+C_GREEN = 5
+C_RED = 6
+C_YELLOW = 7
+C_MAGENTA = 8
+C_CYAN = 9
+C_DIM = 10
+C_BTN_ACTIVE = 11
+C_BTN_DANGER = 12
+C_MODAL_TITLE = 13
+C_TOAST_OK = 14
+C_TOAST_ERR = 15
+C_LANE_0 = 16
+C_LANE_1 = 17
+C_LANE_2 = 18
+C_LANE_3 = 19
+C_LANE_4 = 20
+C_LANE_5 = 21
+C_PILL_HEAD = 22
+C_PILL_LOCAL = 23
+C_PILL_REMOTE = 24
+C_PILL_TAG = 25
+
+LANE_PAIRS = (C_LANE_0, C_LANE_1, C_LANE_2, C_LANE_3, C_LANE_4, C_LANE_5)
+
+SPINNER = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+def init_colors() -> None:
+    curses.start_color()
+    curses.use_default_colors()
+    if curses.COLORS >= 256:
+        # High-contrast 256-color palette (pure white 231 on deep backgrounds)
+        curses.init_pair(C_HEADER, 231, 24)
+        curses.init_pair(C_CMDBAR_KEY, 231, 30)
+        curses.init_pair(C_CMDBAR_TXT, -1, -1)
+        curses.init_pair(C_SELECTED, 231, 25)
+        curses.init_pair(C_GREEN, 40, -1)
+        curses.init_pair(C_RED, 203, -1)
+        curses.init_pair(C_YELLOW, 220, -1)
+        curses.init_pair(C_MAGENTA, 177, -1)
+        curses.init_pair(C_CYAN, 81, -1)
+        curses.init_pair(C_DIM, 245, -1)
+        curses.init_pair(C_BTN_ACTIVE, 231, 25)
+        curses.init_pair(C_BTN_DANGER, 231, 160)
+        curses.init_pair(C_MODAL_TITLE, 81, -1)
+        curses.init_pair(C_TOAST_OK, 231, 28)
+        curses.init_pair(C_TOAST_ERR, 231, 160)
+        # GitKraken-inspired vibrant lane colors
+        curses.init_pair(C_LANE_0, 51, -1)   # bright cyan
+        curses.init_pair(C_LANE_1, 82, -1)   # vibrant green
+        curses.init_pair(C_LANE_2, 207, -1)  # vivid magenta/pink
+        curses.init_pair(C_LANE_3, 214, -1)  # warm orange
+        curses.init_pair(C_LANE_4, 141, -1)  # soft purple
+        curses.init_pair(C_LANE_5, 226, -1)  # bright yellow
+        # Ref pills (white on rich saturated backgrounds)
+        curses.init_pair(C_PILL_HEAD, 231, 31)    # teal/cyan
+        curses.init_pair(C_PILL_LOCAL, 231, 28)   # forest green
+        curses.init_pair(C_PILL_REMOTE, 231, 90)  # deep magenta/purple
+        curses.init_pair(C_PILL_TAG, 16, 220)     # black on gold
+    else:
+        curses.init_pair(C_HEADER, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        curses.init_pair(C_CMDBAR_KEY, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        curses.init_pair(C_CMDBAR_TXT, -1, -1)
+        curses.init_pair(C_SELECTED, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        curses.init_pair(C_GREEN, curses.COLOR_GREEN, -1)
+        curses.init_pair(C_RED, curses.COLOR_RED, -1)
+        curses.init_pair(C_YELLOW, curses.COLOR_YELLOW, -1)
+        curses.init_pair(C_MAGENTA, curses.COLOR_MAGENTA, -1)
+        curses.init_pair(C_CYAN, curses.COLOR_CYAN, -1)
+        curses.init_pair(C_DIM, curses.COLOR_WHITE, -1)
+        curses.init_pair(C_BTN_ACTIVE, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        curses.init_pair(C_BTN_DANGER, curses.COLOR_WHITE, curses.COLOR_RED)
+        curses.init_pair(C_MODAL_TITLE, curses.COLOR_CYAN, -1)
+        curses.init_pair(C_TOAST_OK, curses.COLOR_WHITE, curses.COLOR_GREEN)
+        curses.init_pair(C_TOAST_ERR, curses.COLOR_WHITE, curses.COLOR_RED)
+        curses.init_pair(C_LANE_0, curses.COLOR_CYAN, -1)
+        curses.init_pair(C_LANE_1, curses.COLOR_GREEN, -1)
+        curses.init_pair(C_LANE_2, curses.COLOR_MAGENTA, -1)
+        curses.init_pair(C_LANE_3, curses.COLOR_YELLOW, -1)
+        curses.init_pair(C_LANE_4, curses.COLOR_BLUE, -1)
+        curses.init_pair(C_LANE_5, curses.COLOR_RED, -1)
+        curses.init_pair(C_PILL_HEAD, curses.COLOR_WHITE, curses.COLOR_CYAN)
+        curses.init_pair(C_PILL_LOCAL, curses.COLOR_WHITE, curses.COLOR_GREEN)
+        curses.init_pair(C_PILL_REMOTE, curses.COLOR_WHITE, curses.COLOR_MAGENTA)
+        curses.init_pair(C_PILL_TAG, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+
+
+def safe_addnstr(win, y: int, x: int, text: str, max_len: int, attr: int = 0) -> None:
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w or max_len <= 0:
+        return
+    if x < 0:
+        text = text[-x:]
+        max_len += x
+        x = 0
+    avail = min(max_len, w - x)
+    if y == h - 1 and x + avail >= w:
+        avail = w - x - 1
+    if avail <= 0:
+        return
+    try:
+        win.addnstr(y, x, text, avail, attr)
+    except curses.error:
+        pass
+
+
+def trunc(text: str, width: int, *, tail: bool = False) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    if tail:
+        return "…" + text[-(width - 1) :]
+    return text[: width - 1] + "…"
+
+
+def wrap_lines(text: str, width: int) -> List[str]:
+    width = max(10, width)
+    out: List[str] = []
+    for raw in text.splitlines() or [""]:
+        if not raw:
+            out.append("")
+            continue
+        cur = raw
+        while len(cur) > width:
+            split = cur.rfind(" ", 0, width + 1)
+            if split <= 0:
+                split = width
+            out.append(cur[:split].rstrip())
+            cur = cur[split:].lstrip()
+        out.append(cur)
+    return out
+
+
+def draw_box(win, title: str = "", border_attr: int = 0, title_attr: int = 0) -> None:
+    h, w = win.getmaxyx()
+    if h < 2 or w < 2:
+        return
+    safe_addnstr(win, 0, 0, "╭" + "─" * (w - 2) + "╮", w, border_attr)
+    for y in range(1, h - 1):
+        safe_addnstr(win, y, 0, "│", 1, border_attr)
+        safe_addnstr(win, y, w - 1, "│", 1, border_attr)
+    safe_addnstr(win, h - 1, 0, "╰" + "─" * (w - 2), w - 1, border_attr)
+    try:
+        win.insstr(h - 1, w - 1, "╯", border_attr)
+    except curses.error:
+        pass
+    if title:
+        label = f" {trunc(title, w - 6)} "
+        safe_addnstr(win, 0, 2, label, w - 4, title_attr or border_attr)
+
+
+# ---------------------------------------------------------------------------
+# TUI Application
+# ---------------------------------------------------------------------------
+
+
+class WTManApp:
+    MAIN_COMMANDS = [
+        ("F1", "Help"),
+        ("F2", "Add"),
+        ("F3", "Pull"),
+        ("F4", "Merge"),
+        ("F5", "Fetch"),
+        ("F6", "Graph"),
+        ("F7", "Commit"),
+        ("F8", "Rm"),
+        ("F9", "ForceRm"),
+        ("F10", "Clean"),
+        ("F11", "Shell"),
+        ("F12", "Quit"),
+    ]
+
+    DETAIL_COMMANDS = [
+        ("F1", "Help"),
+        ("F2", "Graph"),
+        ("F3", "Pull"),
+        ("F4", "Merge"),
+        ("F5", "Refresh"),
+        ("F6", "Upstr"),
+        ("F7", "Commit"),
+        ("F8", "Rm"),
+        ("F9", "ForceRm"),
+        ("F10", "Link"),
+        ("F11", "Shell"),
+        ("F12", "Back"),
+    ]
+
+    GRAPH_COMMANDS = [
+        ("F1", "Help"),
+        ("F2", "Diff"),
+        ("F3", "Scope"),
+        ("F4", "+More"),
+        ("F5", "Refresh"),
+        ("/", "Search"),
+        ("F12", "Back"),
+    ]
+
+    def __init__(self, stdscr, repo: WorktreeRepo, fetch_on_start: bool) -> None:
+        self.stdscr = stdscr
+        self.repo = repo
+        self.selected_idx = 0
+        self.scroll_offset = 0
+        self.filter_text = ""
+        self.filter_mode = False
+        self.toast_text = ""
+        self.toast_error = False
+        self.toast_until = 0.0
+        self.marked_paths: set = set()
+
+        # Detail page state (None when on main list)
+        self.detail_wt_path: Optional[Path] = None
+        self._detail_snap: Dict[str, object] = {}
+        self._detail_file_idx = 0
+        self._detail_file_scroll = 0
+        self._detail_live: Dict[str, str] = {"kind": "skip", "msg": ""}
+        self._detail_pr: Dict[str, str] = {"kind": "skip", "msg": ""}
+
+        # GitKraken-style Graph page state
+        self.in_graph_view = False
+        self._graph_scope = "branch+default"  # branch+default | branch | all
+        self._graph_limit = 250
+        self._graph_rows: List[Dict[str, object]] = []
+        self._graph_idx = 0
+        self._graph_scroll = 0
+        self._graph_search = ""
+        self._graph_search_mode = False
+        self._graph_stat_cache: Dict[str, List[str]] = {}
+
+        # Background startup fetch state
+        self._bg_fetching = False
+        self._bg_done = False
+        self._bg_result: Optional[Tuple[bool, str]] = None
+        self._spin_idx = 0
+
+        self.repo.refresh()
+        self._select_first_non_anchor()
+        if fetch_on_start:
+            self._start_bg_fetch()
+
+    def _select_first_non_anchor(self) -> None:
+        visible = self.visible_worktrees()
+        for i, wt in enumerate(visible):
+            if not wt.is_anchor:
+                self.selected_idx = i
+                return
+        self.selected_idx = 0
+
+    def _start_bg_fetch(self) -> None:
+        if self._bg_fetching:
+            return
+        self._bg_fetching = True
+        self._bg_done = False
+        self._bg_result = None
+
+        def worker() -> None:
+            ok, msg = self.repo.fetch_all()
+            self._bg_result = (ok, msg)
+            self._bg_done = True
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def set_toast(self, text: str, *, error: bool = False, duration: float = 4.5) -> None:
+        self.toast_text = text.splitlines()[0] if text else ""
+        self.toast_error = error
+        self.toast_until = time.monotonic() + duration
+
+    def visible_worktrees(self) -> List[Worktree]:
+        if not self.filter_text:
+            return self.repo.worktrees
+        q = self.filter_text.lower()
+        return [
+            wt
+            for wt in self.repo.worktrees
+            if q in wt.branch.lower()
+            or q in wt.rel_path.lower()
+            or q in wt.remote_label.lower()
+            or q in wt.remote_state.lower()
+            or q in wt.changes.lower()
+        ]
+
+    def current_worktree(self) -> Optional[Worktree]:
+        if self.detail_wt_path is not None:
+            for wt in self.repo.worktrees:
+                if wt.path == self.detail_wt_path:
+                    return wt
+            return None
+        vis = self.visible_worktrees()
+        if not vis:
+            return None
+        self.selected_idx = max(0, min(self.selected_idx, len(vis) - 1))
+        return vis[self.selected_idx]
+
+    def _reload_detail_snapshot(self) -> None:
+        wt = self.current_worktree()
+        if wt is None:
+            self.detail_wt_path = None
+            return
+        self._detail_snap = self.repo.detail_snapshot(wt)
+        files: List[Tuple[str, str]] = self._detail_snap.get("changed_files", [])  # type: ignore[assignment]
+        if files:
+            self._detail_file_idx = max(0, min(self._detail_file_idx, len(files) - 1))
+        else:
+            self._detail_file_idx = 0
+            self._detail_file_scroll = 0
+
+    def _start_detail_live_check(self, wt: Worktree) -> None:
+        if wt.detached or wt.is_anchor or not self.repo.remote:
+            self._detail_live = {"kind": "skip", "msg": "N/A (detached / no remote)"}
+            self._detail_pr = {"kind": "skip", "msg": "N/A"}
+            return
+        self._detail_live = {"kind": "loading", "msg": "Checking live remote…"}
+        self._detail_pr = {"kind": "loading", "msg": "Checking open PR…"}
+        target_path = wt.path
+        branch = wt.branch
+
+        def live_worker() -> None:
+            k, m = self.repo.live_remote_check(branch)
+            if self.detail_wt_path == target_path:
+                self._detail_live = {"kind": k, "msg": m}
+
+        def pr_worker() -> None:
+            info = self.repo.open_pr_check(wt)
+            if self.detail_wt_path == target_path:
+                self._detail_pr = info
+
+        threading.Thread(target=live_worker, daemon=True).start()
+        threading.Thread(target=pr_worker, daemon=True).start()
+
+    def refresh_keep_selection(self) -> None:
+        cur = self.current_worktree()
+        target_path = cur.path if cur else None
+        self.repo.refresh()
+        existing_paths = {wt.path for wt in self.repo.worktrees}
+        self.marked_paths &= existing_paths
+        if self.detail_wt_path is not None:
+            if self.detail_wt_path not in existing_paths:
+                self.detail_wt_path = None
+            else:
+                self._reload_detail_snapshot()
+        vis = self.visible_worktrees()
+        if target_path is not None:
+            for i, wt in enumerate(vis):
+                if wt.path == target_path:
+                    self.selected_idx = i
+                    return
+        self.selected_idx = max(0, min(self.selected_idx, len(vis) - 1)) if vis else 0
+
+    def target_worktrees(self) -> List[Worktree]:
+        """Return marked worktrees when on main screen with marks, else [current]."""
+        if self.detail_wt_path is None and self.marked_paths:
+            return [wt for wt in self.repo.worktrees if wt.path in self.marked_paths and not wt.is_anchor]
+        cur = self.current_worktree()
+        return [cur] if cur is not None else []
+
+    def draw_active_screen(self) -> None:
+        if getattr(self, "in_graph_view", False):
+            self.draw_graph()
+        elif getattr(self, "detail_wt_path", None) is not None:
+            self.draw_detail()
+        else:
+            self.draw_main()
+
+    def _draw_command_bar(self, win, row: int, w: int, commands: Sequence[Tuple[str, str]]) -> None:
+        x = 0
+        key_attr = curses.color_pair(C_CMDBAR_KEY) | curses.A_BOLD
+        lbl_attr = curses.color_pair(C_CMDBAR_TXT)
+        for key, label in commands:
+            k_txt = f"{key}"
+            l_txt = f"{label} "
+            need = len(k_txt) + len(l_txt)
+            if x + need > w:
+                break
+            safe_addnstr(win, row, x, k_txt, len(k_txt), key_attr)
+            x += len(k_txt)
+            safe_addnstr(win, row, x, l_txt, len(l_txt), lbl_attr)
+            x += len(l_txt)
+
+    def _draw_footer_or_toast(self, win, h: int, w: int, default_footer: str) -> None:
+        now = time.monotonic()
+        if self.toast_text and now < self.toast_until:
+            t_attr = (
+                curses.color_pair(C_TOAST_ERR) | curses.A_BOLD
+                if self.toast_error
+                else curses.color_pair(C_TOAST_OK) | curses.A_BOLD
+            )
+            prefix = " ✘ " if self.toast_error else " ✔ "
+            safe_addnstr(win, h - 1, 0, trunc(prefix + self.toast_text, w - 1).ljust(w - 1), w - 1, t_attr)
+        else:
+            self.toast_text = ""
+            safe_addnstr(win, h - 1, 0, trunc(default_footer, w - 1), w - 1, curses.A_DIM)
+
+    # --- Main screen rendering (double-buffered, zero flicker) ---
+
+    def draw_main(self) -> None:
+        win = self.stdscr
+        win.erase()
+        h, w = win.getmaxyx()
+
+        if h < 10 or w < 50:
+            safe_addnstr(win, 0, 0, f"Terminal too small ({w}x{h}). Need >= 50x10.", w, curses.A_BOLD)
+            win.noutrefresh()
+            return
+
+        # 1) Top Title / Status Bar (Row 0)
+        non_anchor = [wt for wt in self.repo.worktrees if not wt.is_anchor]
+        gone_cnt = sum(1 for wt in non_anchor if wt.remote_state in {"gone", "gone_merged"})
+        dirty_cnt = sum(1 for wt in non_anchor if wt.is_dirty)
+
+        left_hdr = f" WTM │ {self.repo.root.name}"
+        if self.repo.remote:
+            left_hdr += f" ({self.repo.remote}"
+            if self.repo.default_branch:
+                left_hdr += f" · {self.repo.default_branch}"
+            left_hdr += ")"
+
+        stats = f"{len(non_anchor)} WTs"
+        if self.marked_paths:
+            stats += f" · {len(self.marked_paths)} sel"
+        if gone_cnt:
+            stats += f" · {gone_cnt} gone"
+        if dirty_cnt:
+            stats += f" · {dirty_cnt} dirty"
+
+        if self._bg_fetching:
+            fetch_str = f"{SPINNER[self._spin_idx % len(SPINNER)]} Fetching…"
+        elif self.repo.last_fetch_time:
+            fetch_str = f"● {self.repo.last_fetch_time}"
+        elif self.repo.last_fetch_error:
+            fetch_str = "⚠ fetch err"
+        else:
+            fetch_str = "○ cached"
+
+        right_hdr = f"{stats} │ {fetch_str} "
+        header_attr = curses.color_pair(C_HEADER) | curses.A_BOLD
+        safe_addnstr(win, 0, 0, " " * w, w, header_attr)
+        safe_addnstr(win, 0, 0, trunc(left_hdr, max(10, w - len(right_hdr) - 1)), w, header_attr)
+        if w > len(right_hdr) + 2:
+            safe_addnstr(win, 0, w - len(right_hdr), right_hdr, len(right_hdr), header_attr)
+
+        # 2) Top Command Bar (Row 1)
+        self._draw_command_bar(win, 1, w, self.MAIN_COMMANDS)
+
+        # 3) Optional Filter Bar + Rounded Table Frame
+        border_attr = curses.color_pair(C_DIM) | curses.A_DIM
+        if self.filter_mode or self.filter_text:
+            prefix = " Filter: "
+            safe_addnstr(win, 2, 0, prefix, len(prefix), curses.color_pair(C_CYAN) | curses.A_BOLD)
+            safe_addnstr(
+                win,
+                2,
+                len(prefix),
+                self.filter_text + ("▌" if self.filter_mode else ""),
+                w - len(prefix) - 24,
+                curses.A_BOLD,
+            )
+            hint = "[Enter] Done  [Esc] Clear " if self.filter_mode else "[/] Edit  [Esc] Clear "
+            safe_addnstr(win, 2, max(0, w - len(hint)), hint, len(hint), curses.A_DIM)
+            table_top = 3
+        else:
+            table_top = 2
+
+        # 4) Table Column Geometry (6 columns, 7 borders, 2 spaces padding/col => 19 overhead)
+        c_num = 4
+        c_rem = 11
+        c_sync = 8
+        c_chg = 9
+        rem = max(20, w - 19 - c_num - c_rem - c_sync - c_chg)
+        c_br = max(12, int(rem * 0.45))
+        c_path = max(8, rem - c_br)
+        widths = [c_num, c_br, c_rem, c_sync, c_chg, c_path]
+
+        def hrule(left: str, mid: str, right: str) -> str:
+            return left + mid.join("─" * (cw + 2) for cw in widths) + right
+
+        # Table top border, header row, and header divider
+        safe_addnstr(win, table_top, 0, hrule("╭", "┬", "╮"), w, border_attr)
+        hdr_cells = [
+            f"{'#':>{c_num}}",
+            f"{'Branch':<{c_br}}",
+            f"{'Remote':<{c_rem}}",
+            f"{'Sync':^{c_sync}}",
+            f"{'Changes':^{c_chg}}",
+            f"{'Path':<{c_path}}",
+        ]
+        hx = 0
+        for cell in hdr_cells:
+            safe_addnstr(win, table_top + 1, hx, "│", 1, border_attr)
+            hx += 1
+            safe_addnstr(win, table_top + 1, hx, f" {cell} ", len(cell) + 2, curses.A_BOLD)
+            hx += len(cell) + 2
+        safe_addnstr(win, table_top + 1, hx, "│", 1, border_attr)
+        safe_addnstr(win, table_top + 2, 0, hrule("├", "┼", "┤"), w, border_attr)
+
+        # 5) Worktree Rows (Rows table_top + 3 .. h - 4)
+        list_top = table_top + 3
+        list_bottom = h - 3
+        list_height = max(1, list_bottom - list_top)
+
+        vis = self.visible_worktrees()
+        if vis:
+            self.selected_idx = max(0, min(self.selected_idx, len(vis) - 1))
+            if self.selected_idx < self.scroll_offset:
+                self.scroll_offset = self.selected_idx
+            elif self.selected_idx >= self.scroll_offset + list_height:
+                self.scroll_offset = self.selected_idx - list_height + 1
+            self.scroll_offset = max(0, min(self.scroll_offset, max(0, len(vis) - list_height)))
+        else:
+            self.selected_idx = 0
+            self.scroll_offset = 0
+
+        for row_i in range(list_height):
+            y = list_top + row_i
+            idx = self.scroll_offset + row_i
+            if not vis or idx >= len(vis):
+                # Draw empty framed row to keep table borders continuous
+                ex = 0
+                for cw in widths:
+                    safe_addnstr(win, y, ex, "│", 1, border_attr)
+                    ex += 1 + cw + 2
+                safe_addnstr(win, y, ex, "│", 1, border_attr)
+                if not vis and row_i == 0:
+                    msg = (
+                        "No worktrees match the current filter."
+                        if self.filter_text
+                        else "No worktrees found."
+                    )
+                    safe_addnstr(win, y, 2, trunc(msg, w - 4), w - 4, curses.A_DIM)
+                continue
+
+            wt = vis[idx]
+            selected = idx == self.selected_idx
+            marked = wt.path in self.marked_paths
+
+            if selected and marked:
+                marker = "✓"
+            elif selected:
+                marker = "▸"
+            elif marked:
+                marker = "✓"
+            elif wt.is_current:
+                marker = "★"
+            else:
+                marker = " "
+            num_txt = f"{marker}{wt.index:>{c_num - 1}}"
+            br_disp = f"★ {wt.branch}" if (wt.is_current and (selected or marked)) else wt.branch
+            br_txt = trunc(br_disp, c_br)
+            rem_txt = trunc(wt.remote_label, c_rem)
+            sync_txt = trunc(wt.sync, c_sync)
+            chg_txt = trunc(wt.changes, c_chg)
+            path_txt = trunc(wt.rel_path, c_path, tail=True)
+
+            if selected:
+                sel_attr = curses.color_pair(C_SELECTED) | curses.A_BOLD
+                cells = [
+                    (f" {num_txt:<{c_num}} ", sel_attr),
+                    (f" {br_txt:<{c_br}} ", sel_attr),
+                    (f" {rem_txt:<{c_rem}} ", sel_attr),
+                    (f" {sync_txt:^{c_sync}} ", sel_attr),
+                    (f" {chg_txt:^{c_chg}} ", sel_attr),
+                    (f" {path_txt:<{c_path}} ", sel_attr),
+                ]
+            else:
+                num_attr = (
+                    curses.color_pair(C_GREEN) | curses.A_BOLD
+                    if marked
+                    else (curses.color_pair(C_MAGENTA) | curses.A_BOLD if wt.is_current else curses.A_DIM)
+                )
+                if wt.is_anchor:
+                    br_attr = curses.A_DIM
+                    rem_attr = curses.A_DIM
+                elif wt.remote_state in {"gone", "gone_merged"}:
+                    br_attr = curses.color_pair(C_RED) | curses.A_BOLD
+                    rem_attr = curses.color_pair(C_RED) | curses.A_BOLD
+                elif wt.remote_state == "merged_local":
+                    br_attr = curses.color_pair(C_MAGENTA)
+                    rem_attr = curses.color_pair(C_MAGENTA)
+                elif wt.remote_state == "on_remote":
+                    br_attr = curses.color_pair(C_CYAN)
+                    rem_attr = curses.color_pair(C_GREEN)
+                else:
+                    br_attr = curses.color_pair(C_YELLOW)
+                    rem_attr = curses.color_pair(C_YELLOW)
+
+                sync_attr = (
+                    curses.color_pair(C_RED)
+                    if wt.sync == "gone"
+                    else (curses.color_pair(C_YELLOW) if wt.sync not in {"-", "≡"} else curses.A_DIM)
+                )
+                if wt.is_anchor:
+                    chg_attr = curses.A_DIM
+                elif wt.changes == "clean":
+                    chg_attr = curses.color_pair(C_GREEN)
+                else:
+                    chg_attr = curses.color_pair(C_YELLOW) | curses.A_BOLD
+
+                cells = [
+                    (f" {num_txt:<{c_num}} ", num_attr),
+                    (f" {br_txt:<{c_br}} ", br_attr),
+                    (f" {rem_txt:<{c_rem}} ", rem_attr),
+                    (f" {sync_txt:^{c_sync}} ", sync_attr),
+                    (f" {chg_txt:^{c_chg}} ", chg_attr),
+                    (f" {path_txt:<{c_path}} ", curses.A_DIM),
+                ]
+
+            x_pos = 0
+            for txt, attr in cells:
+                safe_addnstr(win, y, x_pos, "│", 1, border_attr)
+                x_pos += 1
+                safe_addnstr(win, y, x_pos, txt, len(txt), attr)
+                x_pos += len(txt)
+            safe_addnstr(win, y, x_pos, "│", 1, border_attr)
+
+        # 6) Table Bottom Border + Selected Worktree Info Strip (Row h - 3 & h - 2)
+        safe_addnstr(win, h - 3, 0, hrule("╰", "┴", "╯"), w, border_attr)
+        sel = self.current_worktree()
+        if sel:
+            up_part = f" ⇢ {sel.upstream}" if sel.upstream else ""
+            subj = f" │ {sel.short_head} {sel.last_subject}" if sel.last_subject else f" │ {sel.short_head}"
+            info = f" {sel.branch}{up_part} │ {sel.path}{subj}"
+            safe_addnstr(win, h - 2, 0, trunc(info, w - 1), w, curses.A_DIM)
+
+        # 7) Footer / Toast Bar (Row h - 1)
+        pos = f" {self.selected_idx + 1}/{len(vis)} " if vis else " 0/0 "
+        sel_hint = f" [{len(self.marked_paths)} marked]" if self.marked_paths else ""
+        footer = f"{pos}{sel_hint}  ↑↓/jk Move · Space Select · Enter Detail · / Filter · F1-F12 Cmds · Esc Quit"
+        self._draw_footer_or_toast(win, h, w, footer)
+
+        win.noutrefresh()
+
+    # --- Worktree Detail Page rendering ---
+
+    def draw_detail(self) -> None:
+        win = self.stdscr
+        win.erase()
+        h, w = win.getmaxyx()
+
+        wt = self.current_worktree()
+        if wt is None:
+            self.detail_wt_path = None
+            self.draw_main()
+            return
+
+        if h < 14 or w < 54:
+            safe_addnstr(win, 0, 0, f"Terminal too small ({w}x{h}). Need >= 54x14.", w, curses.A_BOLD)
+            win.noutrefresh()
+            return
+
+        border_attr = curses.color_pair(C_DIM) | curses.A_DIM
+        title_attr = curses.color_pair(C_CYAN) | curses.A_BOLD
+
+        # 1) Header Bar (Row 0)
+        star = " ★current" if wt.is_current else ""
+        left_hdr = f" WTM │ Detail: {wt.branch}{star} ({self.repo.root.name})"
+        right_hdr = f" {wt.remote_label} │ {wt.changes} │ Esc Back "
+        header_attr = curses.color_pair(C_HEADER) | curses.A_BOLD
+        safe_addnstr(win, 0, 0, " " * w, w, header_attr)
+        safe_addnstr(win, 0, 0, trunc(left_hdr, max(10, w - len(right_hdr) - 1)), w, header_attr)
+        if w > len(right_hdr) + 2:
+            safe_addnstr(win, 0, w - len(right_hdr), right_hdr, len(right_hdr), header_attr)
+
+        # 2) Top Command Bar (Row 1)
+        self._draw_command_bar(win, 1, w, self.DETAIL_COMMANDS)
+
+        # 3) Info Panel (Rows 2 .. 11, height 10)
+        info_top = 2
+        info_h = 10
+        safe_addnstr(win, info_top, 0, "╭" + "─" * (w - 2) + "╮", w, border_attr)
+        safe_addnstr(win, info_top, 2, " Branch & Worktree Info ", min(26, w - 4), title_attr)
+        for y in range(info_top + 1, info_top + info_h - 1):
+            safe_addnstr(win, y, 0, "│", 1, border_attr)
+            safe_addnstr(win, y, w - 1, "│", 1, border_attr)
+        safe_addnstr(win, info_top + info_h - 1, 0, "╰" + "─" * (w - 2) + "╯", w, border_attr)
+
+        snap = self._detail_snap
+        commit_sha = str(snap.get("commit", wt.head))[:12]
+        author = str(snap.get("author", "-"))
+        cdate = str(snap.get("date", wt.last_date or "-"))
+        subject = str(snap.get("subject", wt.last_subject or "-"))
+
+        half_w = max(24, (w - 6) // 2)
+        col2_x = 3 + half_w + 1
+        col2_w = max(16, w - col2_x - 2)
+
+        # Left column of Info Panel
+        def put_kv(y: int, x: int, maxw: int, k: str, v: str, attr: int = 0) -> None:
+            safe_addnstr(win, y, x, f"{k:<9}: ", 11, curses.A_BOLD)
+            safe_addnstr(win, y, x + 11, trunc(v, max(1, maxw - 11)), max(1, maxw - 11), attr)
+
+        put_kv(info_top + 1, 2, half_w, "Branch", wt.branch + (" ★" if wt.is_current else ""), curses.color_pair(C_CYAN) | curses.A_BOLD)
+        put_kv(info_top + 2, 2, half_w, "Path", str(wt.path), curses.A_DIM)
+        put_kv(info_top + 3, 2, half_w, "Upstream", wt.upstream or "(none)", curses.color_pair(C_GREEN) if wt.upstream else curses.A_DIM)
+        put_kv(info_top + 4, 2, half_w, "Sync", wt.sync, curses.color_pair(C_YELLOW) if wt.sync not in {"-", "≡"} else curses.A_DIM)
+        put_kv(info_top + 5, 2, w - 4, "Commit", f"{commit_sha} ({cdate} · {author})", 0)
+        put_kv(info_top + 6, 2, w - 4, "Subject", subject, curses.A_DIM)
+
+        # Open PR row (full width for PR number + title + review status)
+        pr_kind = self._detail_pr.get("kind", "skip")
+        pr_msg = self._detail_pr.get("msg", "")
+        if pr_kind == "loading":
+            pr_txt = f"{SPINNER[self._spin_idx % len(SPINNER)]} {pr_msg}"
+            pr_attr = curses.color_pair(C_YELLOW)
+        elif pr_kind == "open":
+            pr_txt = f"● OPEN {pr_msg}  [o: details]"
+            pr_attr = curses.color_pair(C_GREEN) | curses.A_BOLD
+        elif pr_kind == "draft":
+            pr_txt = f"◐ {pr_msg}  [o: details]"
+            pr_attr = curses.color_pair(C_YELLOW) | curses.A_BOLD
+        elif pr_kind == "none":
+            pr_txt = "No open PR"
+            pr_attr = curses.A_DIM
+        else:
+            pr_txt = pr_msg or "N/A"
+            pr_attr = curses.A_DIM
+        put_kv(info_top + 7, 2, w - 4, "Open PR", pr_txt, pr_attr)
+
+        # Right column of Info Panel
+        rem_attr = (
+            curses.color_pair(C_RED) | curses.A_BOLD
+            if wt.remote_state in {"gone", "gone_merged"}
+            else (curses.color_pair(C_GREEN) if wt.remote_state == "on_remote" else curses.color_pair(C_YELLOW))
+        )
+        put_kv(info_top + 1, col2_x, col2_w, "Cached", wt.remote_label, rem_attr)
+
+        live_kind = self._detail_live.get("kind", "skip")
+        live_msg = self._detail_live.get("msg", "")
+        if live_kind == "loading":
+            l_txt = f"{SPINNER[self._spin_idx % len(SPINNER)]} {live_msg}"
+            l_attr = curses.color_pair(C_YELLOW)
+        elif live_kind == "exists":
+            l_txt = f"✔ {live_msg}"
+            l_attr = curses.color_pair(C_GREEN) | curses.A_BOLD
+        elif live_kind == "missing":
+            l_txt = f"✖ {live_msg}"
+            l_attr = curses.color_pair(C_RED) | curses.A_BOLD
+        else:
+            l_txt = live_msg or "N/A"
+            l_attr = curses.A_DIM
+        put_kv(info_top + 2, col2_x, col2_w, "Live", l_txt, l_attr)
+
+        mrg_txt = f"Yes (in {self.repo.remote}/{self.repo.default_branch})" if wt.merged else "No"
+        put_kv(info_top + 3, col2_x, col2_w, "Merged", mrg_txt, curses.color_pair(C_GREEN) if wt.merged else curses.A_DIM)
+        chg_attr = curses.color_pair(C_GREEN) if wt.changes == "clean" else (curses.color_pair(C_YELLOW) | curses.A_BOLD)
+        put_kv(info_top + 4, col2_x, col2_w, "Changes", wt.changes, chg_attr)
+
+        # 4) Bottom Split Area: Changed Files (left) | Recent Commits (right)
+        body_top = info_top + info_h
+        body_h = max(4, (h - 1) - body_top)
+        left_w = max(26, int(w * 0.50))
+        right_w = max(24, w - left_w)
+        right_x = left_w
+
+        files: List[Tuple[str, str]] = snap.get("changed_files", [])  # type: ignore[assignment]
+        commits: List[Tuple[str, str, str, str]] = snap.get("recent_commits", [])  # type: ignore[assignment]
+
+        # Left Box: Changed Files
+        safe_addnstr(win, body_top, 0, "╭" + "─" * (left_w - 2) + "╮", left_w, border_attr)
+        f_title = f" Changed Files ({len(files)}) [Space:stage · Enter:diff · d:revert] "
+        safe_addnstr(win, body_top, 2, trunc(f_title, left_w - 4), left_w - 4, title_attr)
+        for y in range(body_top + 1, body_top + body_h - 1):
+            safe_addnstr(win, y, 0, "│", 1, border_attr)
+            safe_addnstr(win, y, left_w - 1, "│", 1, border_attr)
+        safe_addnstr(win, body_top + body_h - 1, 0, "╰" + "─" * (left_w - 2) + "╯", left_w, border_attr)
+
+        inner_h = max(1, body_h - 2)
+        if not files:
+            msg = "N/A (.anchor)" if wt.is_anchor else "✔ Working tree is clean"
+            safe_addnstr(win, body_top + 1, 2, trunc(msg, left_w - 4), left_w - 4, curses.color_pair(C_GREEN) if not wt.is_anchor else curses.A_DIM)
+        else:
+            self._detail_file_idx = max(0, min(self._detail_file_idx, len(files) - 1))
+            if self._detail_file_idx < self._detail_file_scroll:
+                self._detail_file_scroll = self._detail_file_idx
+            elif self._detail_file_idx >= self._detail_file_scroll + inner_h:
+                self._detail_file_scroll = self._detail_file_idx - inner_h + 1
+            for row in range(inner_h):
+                fi = self._detail_file_scroll + row
+                if fi >= len(files):
+                    break
+                xy, fname = files[fi]
+                is_sel = fi == self._detail_file_idx
+                prefix = "▸ " if is_sel else "  "
+                line = f"{prefix}[{xy}] {fname}"
+                if is_sel:
+                    attr = curses.color_pair(C_SELECTED) | curses.A_BOLD
+                    safe_addnstr(win, body_top + 1 + row, 1, trunc(line, left_w - 2).ljust(left_w - 2), left_w - 2, attr)
+                else:
+                    if xy == "??":
+                        f_attr = curses.color_pair(C_RED)
+                    elif xy[0] != " " and xy[1] == " ":
+                        f_attr = curses.color_pair(C_GREEN)
+                    else:
+                        f_attr = curses.color_pair(C_YELLOW)
+                    safe_addnstr(win, body_top + 1 + row, 2, trunc(line, left_w - 4), left_w - 4, f_attr)
+
+        # Right Box: Recent Commits
+        safe_addnstr(win, body_top, right_x, "╭" + "─" * (right_w - 2) + "╮", right_w, border_attr)
+        safe_addnstr(win, body_top, right_x + 2, trunc(f" Recent Commits ({len(commits)}) ", right_w - 4), right_w - 4, title_attr)
+        for y in range(body_top + 1, body_top + body_h - 1):
+            safe_addnstr(win, y, right_x, "│", 1, border_attr)
+            safe_addnstr(win, y, right_x + right_w - 1, "│", 1, border_attr)
+        safe_addnstr(win, body_top + body_h - 1, right_x, "╰" + "─" * (right_w - 2) + "╯", right_w, border_attr)
+
+        for row in range(inner_h):
+            if row >= len(commits):
+                break
+            sha, rel_dt, auth, subj = commits[row]
+            y = body_top + 1 + row
+            cx = right_x + 2
+            max_c = right_w - 4
+            safe_addnstr(win, y, cx, sha + " ", min(len(sha) + 1, max_c), curses.color_pair(C_YELLOW))
+            rest_x = cx + len(sha) + 1
+            rest_w = max_c - (len(sha) + 1)
+            if rest_w > 4:
+                meta_txt = f"{subj} ({rel_dt})"
+                safe_addnstr(win, y, rest_x, trunc(meta_txt, rest_w), rest_w, 0)
+
+        # 5) Footer / Toast Bar
+        footer = " ↑↓/jk File · Space Stage · Enter Diff · d Revert · F2/t Graph · F3 Pull · F4 Merge · F7 Commit · Esc Back"
+        self._draw_footer_or_toast(win, h, w, footer)
+
+        win.noutrefresh()
+
+    # --- GitKraken-style Git Tree Graph Page ---
+
+    def _graph_visible_rows(self) -> List[Dict[str, object]]:
+        if not self._graph_search:
+            return self._graph_rows
+        q = self._graph_search.lower()
+        return [
+            r
+            for r in self._graph_rows
+            if r["sha"]
+            and (
+                q in str(r["subject"]).lower()
+                or q in str(r["author"]).lower()
+                or q in str(r["short"]).lower()
+                or q in str(r["refs"]).lower()
+            )
+        ]
+
+    def _graph_move(self, delta: int) -> None:
+        rows = self._graph_visible_rows()
+        if not rows:
+            self._graph_idx = 0
+            return
+        n = len(rows)
+        pos = max(0, min(self._graph_idx, n - 1))
+        step = 1 if delta >= 0 else -1
+        remaining = abs(delta)
+        cur = pos
+        while remaining > 0:
+            nxt = cur + step
+            if nxt < 0 or nxt >= n:
+                break
+            cur = nxt
+            if rows[cur]["sha"]:
+                pos = cur
+                remaining -= 1
+        self._graph_idx = pos
+
+    def _load_graph(self) -> None:
+        wt = self.current_worktree()
+        if wt is None:
+            self._graph_rows = []
+            return
+        self._graph_rows = self.repo.git_graph_rows(
+            wt,
+            scope=self._graph_scope,
+            limit=self._graph_limit,
+        )
+        self._graph_idx = 0
+        self._graph_scroll = 0
+        for i, r in enumerate(self._graph_rows):
+            if r["sha"]:
+                self._graph_idx = i
+                break
+
+    def _draw_ref_pills(self, win, y: int, x: int, max_x: int, refs_raw: str, selected: bool) -> int:
+        if not refs_raw or x >= max_x:
+            return x
+        for token in [t.strip() for t in refs_raw.split(",") if t.strip()]:
+            if x >= max_x - 2:
+                break
+            if token.startswith("HEAD -> "):
+                label = " ★ " + token[8:] + " "
+                pair = C_PILL_HEAD
+            elif token == "HEAD":
+                label = " ★ HEAD "
+                pair = C_PILL_HEAD
+            elif token.startswith("tag: "):
+                label = " ⚑ " + token[5:] + " "
+                pair = C_PILL_TAG
+            elif "/" in token and (
+                (self.repo.remote and token.startswith(self.repo.remote + "/"))
+                or token.startswith("origin/")
+            ):
+                label = " ☁ " + token + " "
+                pair = C_PILL_REMOTE
+            else:
+                label = " ⎇ " + token + " "
+                pair = C_PILL_LOCAL
+
+            avail = max_x - x
+            if len(label) > avail:
+                label = trunc(label, avail)
+            attr = curses.color_pair(pair) | curses.A_BOLD
+            safe_addnstr(win, y, x, label, len(label), attr)
+            x += len(label)
+            if x < max_x:
+                gap_attr = (curses.color_pair(C_SELECTED) | curses.A_BOLD) if selected else 0
+                safe_addnstr(win, y, x, " ", 1, gap_attr)
+                x += 1
+        return x
+
+    def draw_graph(self) -> None:
+        win = self.stdscr
+        win.erase()
+        h, w = win.getmaxyx()
+
+        wt = self.current_worktree()
+        if wt is None:
+            self.in_graph_view = False
+            return
+
+        if h < 14 or w < 56:
+            safe_addnstr(win, 0, 0, f"Terminal too small ({w}x{h}). Need >= 56x14.", w, curses.A_BOLD)
+            win.noutrefresh()
+            return
+
+        border_attr = curses.color_pair(C_DIM) | curses.A_DIM
+        title_attr = curses.color_pair(C_CYAN) | curses.A_BOLD
+
+        scope_labels = {
+            "branch+default": f"{wt.branch} + {self.repo.default_branch or 'default'}",
+            "branch": f"{wt.branch} only",
+            "all": "All branches",
+        }
+        scope_disp = scope_labels.get(self._graph_scope, self._graph_scope)
+
+        # 1) Header Bar (Row 0)
+        left_hdr = f" WTM │ Git Tree Graph — {wt.branch} [{scope_disp}]"
+        rows = self._graph_visible_rows()
+        commit_total = sum(1 for r in rows if r["sha"])
+        right_hdr = f" {commit_total} commits │ Esc Back "
+        header_attr = curses.color_pair(C_HEADER) | curses.A_BOLD
+        safe_addnstr(win, 0, 0, " " * w, w, header_attr)
+        safe_addnstr(win, 0, 0, trunc(left_hdr, max(10, w - len(right_hdr) - 1)), w, header_attr)
+        if w > len(right_hdr) + 2:
+            safe_addnstr(win, 0, w - len(right_hdr), right_hdr, len(right_hdr), header_attr)
+
+        # 2) Top Command Bar (Row 1)
+        self._draw_command_bar(win, 1, w, self.GRAPH_COMMANDS)
+
+        # 3) Optional Search Bar (Row 2)
+        if self._graph_search_mode or self._graph_search:
+            prefix = " Search commits: "
+            safe_addnstr(win, 2, 0, prefix, len(prefix), curses.color_pair(C_CYAN) | curses.A_BOLD)
+            safe_addnstr(
+                win,
+                2,
+                len(prefix),
+                self._graph_search + ("▌" if self._graph_search_mode else ""),
+                w - len(prefix) - 24,
+                curses.A_BOLD,
+            )
+            hint = "[Enter] Done  [Esc] Clear " if self._graph_search_mode else "[/] Edit  [Esc] Clear "
+            safe_addnstr(win, 2, max(0, w - len(hint)), hint, len(hint), curses.A_DIM)
+            graph_top = 3
+        else:
+            graph_top = 2
+
+        # 4) Layout: Main Graph Box + Bottom Commit Preview Box
+        preview_h = min(8, max(5, h // 4))
+        graph_h = max(6, (h - 1) - graph_top - preview_h)
+        preview_top = graph_top + graph_h
+
+        # Graph Box Frame
+        safe_addnstr(win, graph_top, 0, "╭" + "─" * (w - 2) + "╮", w, border_attr)
+        g_title = f" Commit Graph ({scope_disp}) [a: switch scope · Enter: full diff] "
+        safe_addnstr(win, graph_top, 2, trunc(g_title, w - 4), w - 4, title_attr)
+        for y in range(graph_top + 1, graph_top + graph_h - 1):
+            safe_addnstr(win, y, 0, "│", 1, border_attr)
+            safe_addnstr(win, y, w - 1, "│", 1, border_attr)
+        safe_addnstr(win, graph_top + graph_h - 1, 0, "╰" + "─" * (w - 2) + "╯", w, border_attr)
+
+        inner_h = max(1, graph_h - 2)
+        if rows:
+            self._graph_idx = max(0, min(self._graph_idx, len(rows) - 1))
+            if self._graph_idx < self._graph_scroll:
+                self._graph_scroll = self._graph_idx
+            elif self._graph_idx >= self._graph_scroll + inner_h:
+                self._graph_scroll = self._graph_idx - inner_h + 1
+            self._graph_scroll = max(0, min(self._graph_scroll, max(0, len(rows) - inner_h)))
+        else:
+            self._graph_idx = 0
+            self._graph_scroll = 0
+
+        # Column widths inside graph box (inner width = w - 2)
+        inner_w = w - 2
+        col_date = 14 if inner_w >= 86 else 0
+        col_auth = 16 if inner_w >= 104 else 0
+        col_sha = 9
+        right_cols = col_sha + (col_auth + 2 if col_auth else 0) + (col_date + 2 if col_date else 0) + 2
+
+        if not rows:
+            safe_addnstr(win, graph_top + 1, 3, "No commits found.", w - 6, curses.A_DIM)
+        else:
+            # Compute a steady graph column width for visible rows so commit text aligns cleanly
+            vis_slice = rows[self._graph_scroll : self._graph_scroll + inner_h]
+            max_cells = max((len(r["cells"]) for r in vis_slice), default=2)  # type: ignore[arg-type]
+            graph_col_w = max(4, min(max_cells + 2, inner_w // 3))
+
+            for r_i in range(inner_h):
+                idx = self._graph_scroll + r_i
+                if idx >= len(rows):
+                    break
+                row = rows[idx]
+                y = graph_top + 1 + r_i
+                is_sel = idx == self._graph_idx and bool(row["sha"])
+                sel_attr = curses.color_pair(C_SELECTED) | curses.A_BOLD
+
+                if is_sel:
+                    safe_addnstr(win, y, 1, " " * inner_w, inner_w, sel_attr)
+
+                # Draw continuous 90-degree colored lanes from precomputed cells
+                cells: List[Tuple[str, int]] = row["cells"]  # type: ignore[assignment]
+                x = 2
+                for ch, c_idx in cells[:graph_col_w]:
+                    if ch == " ":
+                        if is_sel:
+                            safe_addnstr(win, y, x, " ", 1, sel_attr)
+                    else:
+                        if is_sel:
+                            c_attr = sel_attr
+                        else:
+                            pair = LANE_PAIRS[c_idx % len(LANE_PAIRS)] if c_idx >= 0 else C_DIM
+                            c_attr = curses.color_pair(pair) | (curses.A_BOLD if ch in ("●", "◆") else 0)
+                        safe_addnstr(win, y, x, ch, 1, c_attr)
+                    x += 1
+
+                if not row["sha"]:
+                    continue
+
+                # Align ref pills + commit subject right after the graph rail column
+                text_x = max(x + 1, 2 + graph_col_w)
+                msg_end = max(text_x + 6, w - 1 - right_cols)
+                refs_s = str(row["refs"])
+                if refs_s:
+                    text_x = self._draw_ref_pills(win, y, text_x, msg_end - 4, refs_s, is_sel)
+
+                subj_w = max(1, msg_end - text_x - 1)
+                subj_attr = sel_attr if is_sel else (curses.A_BOLD if "HEAD" in refs_s else 0)
+                safe_addnstr(win, y, text_x, trunc(str(row["subject"]), subj_w), subj_w, subj_attr)
+
+                # Right-aligned metadata: Author | Relative Date | Short SHA
+                rx = w - 1 - right_cols
+                if col_auth:
+                    a_attr = sel_attr if is_sel else curses.color_pair(C_CYAN)
+                    safe_addnstr(win, y, rx, trunc(str(row["author"]), col_auth).ljust(col_auth), col_auth, a_attr)
+                    rx += col_auth + 2
+                if col_date:
+                    d_attr = sel_attr if is_sel else curses.A_DIM
+                    safe_addnstr(win, y, rx, trunc(str(row["date"]), col_date).rjust(col_date), col_date, d_attr)
+                    rx += col_date + 2
+                s_attr = sel_attr if is_sel else curses.color_pair(C_YELLOW)
+                safe_addnstr(win, y, rx, trunc(str(row["short"]), col_sha), col_sha, s_attr)
+
+        # 5) Bottom Commit Preview Box
+        safe_addnstr(win, preview_top, 0, "╭" + "─" * (w - 2) + "╮", w, border_attr)
+        safe_addnstr(win, preview_top, 2, " Commit Details ", min(18, w - 4), title_attr)
+        for y in range(preview_top + 1, preview_top + preview_h - 1):
+            safe_addnstr(win, y, 0, "│", 1, border_attr)
+            safe_addnstr(win, y, w - 1, "│", 1, border_attr)
+        safe_addnstr(win, preview_top + preview_h - 1, 0, "╰" + "─" * (w - 2) + "╯", w, border_attr)
+
+        sel_row = rows[self._graph_idx] if rows and self._graph_idx < len(rows) else None
+        if sel_row and sel_row["sha"]:
+            sha = sel_row["sha"]
+            if sha not in self._graph_stat_cache:
+                self._graph_stat_cache[sha] = self.repo.commit_stat(wt, sha)
+            stat_lines = self._graph_stat_cache[sha]
+            p_inner = max(1, preview_h - 2)
+            for pi in range(p_inner):
+                if pi >= len(stat_lines):
+                    break
+                ln = stat_lines[pi]
+                if pi == 0:
+                    p_attr = curses.color_pair(C_YELLOW) | curses.A_BOLD
+                elif pi == 3:
+                    p_attr = curses.A_BOLD
+                elif "|" in ln and ("+" in ln or "-" in ln):
+                    p_attr = curses.color_pair(C_GREEN)
+                else:
+                    p_attr = curses.A_DIM
+                safe_addnstr(win, preview_top + 1 + pi, 2, trunc(ln, w - 4), w - 4, p_attr)
+
+        # 6) Footer / Toast Bar
+        footer = " ↑↓/jk Commit · Enter Full Diff · a/F3 Switch Scope · +/F4 Load More · / Search · Esc Back"
+        self._draw_footer_or_toast(win, h, w, footer)
+
+        win.noutrefresh()
+
+    # --- Modal popup primitives ---
+
+    def _centered_modal(self, height: int, width: int):
+        sh, sw = self.stdscr.getmaxyx()
+        mh = min(max(6, height), max(6, sh - 2))
+        mw = min(max(30, width), max(30, sw - 4))
+        my = max(0, (sh - mh) // 2)
+        mx = max(0, (sw - mw) // 2)
+        return curses.newwin(mh, mw, my, mx)
+
+    def show_message_modal(
+        self,
+        title: str,
+        message: str,
+        *,
+        error: bool = False,
+        wide: bool = False,
+        colorize_diff: bool = False,
+    ) -> None:
+        scroll = 0
+        while True:
+            self.draw_active_screen()
+            sh, sw = self.stdscr.getmaxyx()
+            mw = min(104 if wide else 78, max(44, sw - 6))
+            lines = wrap_lines(message, mw - 4)
+            mh = min(sh - 3, max(8, len(lines) + 6))
+            win = self._centered_modal(mh, mw)
+            win.erase()
+            b_attr = curses.color_pair(C_RED if error else C_CYAN) | curses.A_BOLD
+            draw_box(win, title, b_attr, b_attr)
+
+            body_h = max(1, mh - 5)
+            max_scroll = max(0, len(lines) - body_h)
+            scroll = max(0, min(scroll, max_scroll))
+
+            for i in range(body_h):
+                li = scroll + i
+                if li >= len(lines):
+                    break
+                ln = lines[li]
+                attr = 0
+                if colorize_diff:
+                    if ln.startswith("+") and not ln.startswith("+++"):
+                        attr = curses.color_pair(C_GREEN)
+                    elif ln.startswith("-") and not ln.startswith("---"):
+                        attr = curses.color_pair(C_RED)
+                    elif ln.startswith("@@") or ln.startswith("==="):
+                        attr = curses.color_pair(C_CYAN) | curses.A_BOLD
+                safe_addnstr(win, 2 + i, 2, ln, mw - 4, attr)
+
+            if max_scroll > 0:
+                pct = f" {scroll + 1}-{min(len(lines), scroll + body_h)}/{len(lines)} (↑↓/PgUp/PgDn) "
+                safe_addnstr(win, mh - 2, 2, trunc(pct, mw - 14), mw - 14, curses.A_DIM)
+                btn = " OK [Esc] "
+                safe_addnstr(
+                    win,
+                    mh - 2,
+                    max(2, mw - len(btn) - 2),
+                    btn,
+                    len(btn),
+                    curses.color_pair(C_BTN_DANGER if error else C_BTN_ACTIVE) | curses.A_BOLD,
+                )
+            else:
+                btn = " OK [Esc] "
+                bx = max(2, (mw - len(btn)) // 2)
+                safe_addnstr(
+                    win,
+                    mh - 2,
+                    bx,
+                    btn,
+                    len(btn),
+                    curses.color_pair(C_BTN_DANGER if error else C_BTN_ACTIVE) | curses.A_BOLD,
+                )
+            win.noutrefresh()
+            curses.doupdate()
+
+            key = self.stdscr.getch()
+            if key == -1 or key == curses.KEY_RESIZE:
+                continue
+            if key in (curses.KEY_UP, ord("k")):
+                scroll = max(0, scroll - 1)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                scroll = min(max_scroll, scroll + 1)
+            elif key == curses.KEY_PPAGE:
+                scroll = max(0, scroll - max(1, body_h - 2))
+            elif key == curses.KEY_NPAGE:
+                scroll = min(max_scroll, scroll + max(1, body_h - 2))
+            elif key in (10, 13, 27, ord(" "), ord("q"), ord("Q")):
+                return
+
+    def show_confirm_modal(
+        self,
+        title: str,
+        message: str,
+        *,
+        confirm_label: str = "Confirm",
+        cancel_label: str = "Cancel",
+        danger: bool = False,
+        default_confirm: bool = True,
+    ) -> bool:
+        focus_confirm = default_confirm
+        while True:
+            self.draw_active_screen()
+            sh, sw = self.stdscr.getmaxyx()
+            mw = min(72, max(42, sw - 8))
+            lines = wrap_lines(message, mw - 4)
+            mh = min(sh - 4, len(lines) + 6)
+            win = self._centered_modal(mh, mw)
+            win.erase()
+            b_attr = curses.color_pair(C_RED if danger else C_CYAN) | curses.A_BOLD
+            draw_box(win, title, b_attr, b_attr)
+
+            for i, ln in enumerate(lines[: mh - 5]):
+                safe_addnstr(win, 2 + i, 2, ln, mw - 4)
+
+            c_btn = f" {confirm_label} "
+            x_btn = f" {cancel_label} "
+            total_w = len(c_btn) + 4 + len(x_btn)
+            start_x = max(2, (mw - total_w) // 2)
+            c_attr = (
+                (curses.color_pair(C_BTN_DANGER if danger else C_BTN_ACTIVE) | curses.A_BOLD)
+                if focus_confirm
+                else curses.A_DIM
+            )
+            x_attr = (
+                (curses.color_pair(C_BTN_ACTIVE) | curses.A_BOLD)
+                if not focus_confirm
+                else curses.A_DIM
+            )
+            safe_addnstr(win, mh - 2, start_x, c_btn, len(c_btn), c_attr)
+            safe_addnstr(win, mh - 2, start_x + len(c_btn) + 4, x_btn, len(x_btn), x_attr)
+
+            win.noutrefresh()
+            curses.doupdate()
+
+            key = self.stdscr.getch()
+            if key == -1 or key == curses.KEY_RESIZE:
+                continue
+            if key in (curses.KEY_LEFT, curses.KEY_RIGHT, 9, ord("h"), ord("l")):
+                focus_confirm = not focus_confirm
+            elif key in (ord("y"), ord("Y")):
+                return True
+            elif key in (ord("n"), ord("N"), 27):
+                return False
+            elif key in (10, 13):
+                return focus_confirm
+
+    def run_with_progress(self, title: str, message: str, fn: Callable[[], object]) -> object:
+        done = threading.Event()
+        holder: Dict[str, object] = {}
+
+        def worker() -> None:
+            try:
+                holder["result"] = fn()
+            except Exception as exc:
+                holder["error"] = exc
+            finally:
+                done.set()
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+
+        self.stdscr.timeout(80)
+        spin = 0
+        try:
+            while not done.is_set():
+                self.draw_active_screen()
+                mw = 56
+                mh = 6
+                win = self._centered_modal(mh, mw)
+                win.erase()
+                b_attr = curses.color_pair(C_CYAN) | curses.A_BOLD
+                draw_box(win, title, b_attr, b_attr)
+                s = SPINNER[spin % len(SPINNER)]
+                safe_addnstr(win, 2, 3, f"{s} {trunc(message, mw - 8)}", mw - 6, curses.A_BOLD)
+                safe_addnstr(win, 4, 3, "Please wait…", mw - 6, curses.A_DIM)
+                win.noutrefresh()
+                curses.doupdate()
+                spin += 1
+                self.stdscr.getch()
+        finally:
+            self.stdscr.timeout(120)
+
+        if "error" in holder:
+            raise holder["error"]  # type: ignore[misc]
+        return holder.get("result")
+
+    def show_form_modal(
+        self,
+        title: str,
+        fields: List[Dict[str, str]],
+        *,
+        submit_label: str = "Create",
+        completions: Optional[Dict[int, List[str]]] = None,
+    ) -> Optional[List[str]]:
+        """Multi-field modal form with inline editing and optional Tab autocomplete."""
+        values = [f.get("default", "") for f in fields]
+        cursors = [len(v) for v in values]
+        focus = 0
+        completions = completions or {}
+        curses.curs_set(1)
+        try:
+            while True:
+                self.draw_active_screen()
+                sh, sw = self.stdscr.getmaxyx()
+                mw = min(74, max(48, sw - 6))
+                has_comp = focus in completions and bool(completions[focus])
+                mh = min(sh - 2, 7 + len(fields) * 3 + (1 if has_comp else 0))
+                win = self._centered_modal(mh, mw)
+                win.erase()
+                b_attr = curses.color_pair(C_CYAN) | curses.A_BOLD
+                draw_box(win, title, b_attr, b_attr)
+
+                cursor_pos: Optional[Tuple[int, int]] = None
+                y = 2
+                for i, field in enumerate(fields):
+                    lbl = field["label"]
+                    is_active = i == focus
+                    safe_addnstr(
+                        win,
+                        y,
+                        3,
+                        lbl,
+                        mw - 6,
+                        (curses.color_pair(C_CYAN) | curses.A_BOLD) if is_active else curses.A_DIM,
+                    )
+                    box_w = mw - 6
+                    val = values[i]
+                    cur = cursors[i]
+                    # Horizontal scroll for long values
+                    view_start = max(0, cur - (box_w - 3))
+                    shown = val[view_start : view_start + box_w - 2]
+                    f_attr = (
+                        curses.color_pair(C_SELECTED) | curses.A_BOLD
+                        if is_active
+                        else curses.A_UNDERLINE
+                    )
+                    safe_addnstr(win, y + 1, 3, (" " + shown).ljust(box_w), box_w, f_attr)
+                    if is_active:
+                        cy = win.getbegyx()[0] + y + 1
+                        cx = win.getbegyx()[1] + 4 + (cur - view_start)
+                        cursor_pos = (cy, min(cx, win.getbegyx()[1] + mw - 4))
+                    y += 3
+
+                if has_comp:
+                    q = values[focus].lower()
+                    matches = [m for m in completions[focus] if q in m.lower()][:4]
+                    hint = "Tab complete: " + (", ".join(matches) if matches else "(no matches)")
+                    safe_addnstr(win, mh - 4, 3, trunc(hint, mw - 6), mw - 6, curses.A_DIM)
+
+                footer = f"[Enter] {submit_label}   [Tab/↑↓] Next field   [Esc] Cancel"
+                safe_addnstr(win, mh - 2, 3, trunc(footer, mw - 6), mw - 6, curses.A_DIM)
+
+                win.noutrefresh()
+                curses.doupdate()
+                if cursor_pos:
+                    try:
+                        curses.setsyx(cursor_pos[0], cursor_pos[1])
+                        curses.doupdate()
+                    except curses.error:
+                        pass
+
+                key = self.stdscr.getch()
+                if key == -1 or key == curses.KEY_RESIZE:
+                    continue
+                if key == 27:  # Esc
+                    return None
+                if key in (10, 13):  # Enter
+                    if focus < len(fields) - 1 and not values[focus] and fields[focus].get("required"):
+                        continue
+                    return values
+                if key == 9:  # Tab: autocomplete if matches exist and single/prefix, else next field
+                    if focus in completions and values[focus]:
+                        q = values[focus].lower()
+                        matches = [m for m in completions[focus] if m.lower().startswith(q)]
+                        if not matches:
+                            matches = [m for m in completions[focus] if q in m.lower()]
+                        if matches:
+                            if values[focus] in matches and len(matches) > 1:
+                                nxt = matches[(matches.index(values[focus]) + 1) % len(matches)]
+                            else:
+                                nxt = matches[0]
+                            values[focus] = nxt
+                            cursors[focus] = len(nxt)
+                            continue
+                    focus = (focus + 1) % len(fields)
+                elif key == curses.KEY_BTAB or key == curses.KEY_UP:
+                    focus = (focus - 1) % len(fields)
+                elif key == curses.KEY_DOWN:
+                    focus = (focus + 1) % len(fields)
+                elif key == curses.KEY_LEFT:
+                    cursors[focus] = max(0, cursors[focus] - 1)
+                elif key == curses.KEY_RIGHT:
+                    cursors[focus] = min(len(values[focus]), cursors[focus] + 1)
+                elif key == curses.KEY_HOME or key == 1:
+                    cursors[focus] = 0
+                elif key == curses.KEY_END or key == 5:
+                    cursors[focus] = len(values[focus])
+                elif key in (curses.KEY_BACKSPACE, 127, 8):
+                    if cursors[focus] > 0:
+                        v = values[focus]
+                        c = cursors[focus]
+                        values[focus] = v[: c - 1] + v[c:]
+                        cursors[focus] = c - 1
+                elif key == curses.KEY_DC:
+                    v = values[focus]
+                    c = cursors[focus]
+                    if c < len(v):
+                        values[focus] = v[:c] + v[c + 1 :]
+                elif key == 21:  # Ctrl-U clear field
+                    values[focus] = ""
+                    cursors[focus] = 0
+                elif 32 <= key <= 126:
+                    v = values[focus]
+                    c = cursors[focus]
+                    values[focus] = v[:c] + chr(key) + v[c:]
+                    cursors[focus] = c + 1
+        finally:
+            curses.curs_set(0)
+
+    # --- Actions ---
+
+    def action_add(self) -> None:
+        default_start = (
+            f"{self.repo.remote}/{self.repo.default_branch}"
+            if self.repo.remote and self.repo.default_branch
+            else ""
+        )
+        candidates = self.repo.list_candidate_branches()
+        result = self.show_form_modal(
+            "Add Worktree",
+            [
+                {"label": "Branch name (new or existing, Tab to autocomplete):", "default": "", "required": "1"},
+                {"label": f"Start point (blank = {default_start or 'HEAD'}):", "default": ""},
+            ],
+            submit_label="Add Worktree",
+            completions={0: candidates},
+        )
+        if result is None:
+            return
+        branch, start = result[0].strip(), result[1].strip()
+        if not branch:
+            self.set_toast("Add cancelled — branch name was empty.", error=True)
+            return
+
+        ok, msg = self.run_with_progress(
+            "Adding Worktree",
+            f"Creating worktree for '{branch}'…",
+            lambda: self.repo.add_worktree(branch, start),
+        )  # type: ignore[misc]
+        self.refresh_keep_selection()
+        if ok:
+            # Move cursor to the newly added worktree
+            for i, wt in enumerate(self.visible_worktrees()):
+                if wt.branch == branch:
+                    self.selected_idx = i
+                    break
+            self.set_toast(msg)
+        else:
+            self.show_message_modal("Add Worktree Failed", msg, error=True)
+
+    def action_remove(self, *, force_default: bool = False) -> None:
+        targets = self.target_worktrees()
+        if not targets:
+            return
+        if len(targets) > 1:
+            self._action_batch_remove(targets, force_default=force_default)
+            return
+        wt = targets[0]
+        if wt.is_anchor:
+            self.show_message_modal("Protected", "The .anchor directory cannot be removed.", error=True)
+            return
+
+        # Interactive remove options modal
+        branch_modes = ["keep", "local", "all"]
+        mode_labels = [
+            "Keep branch [n]",
+            f"Delete local branch '{wt.branch}' [y]",
+            f"Delete local + remote '{self.repo.remote}/{wt.branch}' [a]",
+        ]
+        # Default to deleting local branch if remote is already GONE
+        mode_idx = 1 if (not wt.detached and wt.remote_state in {"gone", "gone_merged"}) else 0
+        force = force_default
+        focus_row = 4 if force_default else (3 if wt.detached else 0)
+        focus_confirm = not (force_default and wt.is_dirty)
+
+        while True:
+            self.draw_active_screen()
+            sh, sw = self.stdscr.getmaxyx()
+            mw = min(72, max(50, sw - 6))
+            mh = 17 if not wt.detached else 13
+            win = self._centered_modal(mh, mw)
+            win.erase()
+            b_attr = curses.color_pair(C_RED if force else C_YELLOW) | curses.A_BOLD
+            title = "FORCE Remove Worktree" if force else "Remove Worktree"
+            draw_box(win, title, b_attr, b_attr)
+
+            safe_addnstr(win, 2, 3, f"Branch : {wt.branch}", mw - 6, curses.color_pair(C_CYAN) | curses.A_BOLD)
+            safe_addnstr(win, 3, 3, f"Path   : {trunc(str(wt.path), mw - 15, tail=True)}", mw - 6, curses.A_DIM)
+            st_line = f"Status : {wt.remote_label}  │  Changes: {wt.changes}"
+            st_attr = curses.color_pair(C_YELLOW) | curses.A_BOLD if wt.is_dirty else curses.color_pair(C_GREEN)
+            safe_addnstr(win, 4, 3, trunc(st_line, mw - 6), mw - 6, st_attr)
+
+            y = 6
+            if wt.is_dirty:
+                warn = "⚠ Uncommitted changes will be LOST if force-removed!"
+                safe_addnstr(win, y, 3, trunc(warn, mw - 6), mw - 6, curses.color_pair(C_RED) | curses.A_BOLD)
+                y += 1
+
+            if not wt.detached:
+                safe_addnstr(win, y, 3, "Branch cleanup:", mw - 6, curses.A_BOLD)
+                y += 1
+                for i, lbl in enumerate(mode_labels):
+                    if i == 2 and not self.repo.remote:
+                        continue
+                    radio = "◉" if mode_idx == i else "○"
+                    attr = (curses.color_pair(C_SELECTED) | curses.A_BOLD) if focus_row == i else 0
+                    safe_addnstr(win, y, 5, trunc(f"{radio} {lbl}", mw - 8), mw - 8, attr)
+                    y += 1
+                y += 1
+
+            chk = "☑" if force else "☐"
+            f_lbl = f"{chk} Force remove (--force) [f]"
+            f_attr = (
+                curses.color_pair(C_SELECTED) | curses.A_BOLD
+                if focus_row == 3
+                else (curses.color_pair(C_RED) | curses.A_BOLD if force else 0)
+            )
+            safe_addnstr(win, y, 3, trunc(f_lbl, mw - 6), mw - 6, f_attr)
+
+            # Buttons
+            c_btn = " FORCE REMOVE " if force else " Remove "
+            x_btn = " Cancel "
+            total_w = len(c_btn) + 4 + len(x_btn)
+            bx = max(2, (mw - total_w) // 2)
+            c_attr = (
+                curses.color_pair(C_BTN_DANGER) | curses.A_BOLD
+                if (focus_row == 4 and focus_confirm)
+                else curses.color_pair(C_RED)
+            )
+            x_attr = (
+                curses.color_pair(C_BTN_ACTIVE) | curses.A_BOLD
+                if (focus_row == 4 and not focus_confirm)
+                else curses.A_DIM
+            )
+            safe_addnstr(win, mh - 2, bx, c_btn, len(c_btn), c_attr)
+            safe_addnstr(win, mh - 2, bx + len(c_btn) + 4, x_btn, len(x_btn), x_attr)
+
+            win.noutrefresh()
+            curses.doupdate()
+
+            key = self.stdscr.getch()
+            if key == -1 or key == curses.KEY_RESIZE:
+                continue
+            if key == 27:
+                return
+            if key in (ord("n"), ord("N")) and not wt.detached:
+                mode_idx = 0
+            elif key in (ord("y"), ord("Y")) and not wt.detached:
+                mode_idx = 1
+            elif key in (ord("a"), ord("A")) and not wt.detached and self.repo.remote:
+                mode_idx = 2
+            elif key in (ord("f"), ord("F")):
+                force = not force
+            elif key in (curses.KEY_UP, ord("k")):
+                if wt.detached:
+                    focus_row = 3 if focus_row == 4 else 4
+                else:
+                    focus_row = (focus_row - 1) % 5
+                    if focus_row == 2 and not self.repo.remote:
+                        focus_row = 1
+            elif key in (curses.KEY_DOWN, ord("j"), 9):
+                if wt.detached:
+                    focus_row = 4 if focus_row == 3 else 3
+                else:
+                    focus_row = (focus_row + 1) % 5
+                    if focus_row == 2 and not self.repo.remote:
+                        focus_row = 3
+            elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")) and focus_row == 4:
+                focus_confirm = not focus_confirm
+            elif key == ord(" "):
+                if focus_row in (0, 1, 2) and not wt.detached:
+                    mode_idx = focus_row
+                elif focus_row == 3:
+                    force = not force
+            elif key in (10, 13):
+                if focus_row == 4 and not focus_confirm:
+                    return
+                break
+
+        branch_mode = "keep" if wt.detached else branch_modes[mode_idx]
+        ok, msg, can_force = self.run_with_progress(
+            "Removing Worktree",
+            f"Removing {wt.rel_path}…",
+            lambda: self.repo.remove_worktree(wt, force=force, branch_mode=branch_mode),
+        )  # type: ignore[misc]
+
+        if not ok and can_force:
+            retry = self.show_confirm_modal(
+                "Worktree Has Changes — Force Remove?",
+                f"Normal removal failed:\n{msg}\n\nRetry with --force? Uncommitted changes will be lost.",
+                confirm_label="Force Remove",
+                cancel_label="Cancel",
+                danger=True,
+                default_confirm=False,
+            )
+            if retry:
+                ok, msg, _ = self.run_with_progress(
+                    "Force Removing Worktree",
+                    f"Force-removing {wt.rel_path}…",
+                    lambda: self.repo.remove_worktree(wt, force=True, branch_mode=branch_mode),
+                )  # type: ignore[misc]
+
+        self.refresh_keep_selection()
+        if ok:
+            self.set_toast(msg.replace("\n", " · "))
+        else:
+            self.show_message_modal("Remove Failed", msg, error=True)
+
+    def action_clean_gone(self) -> None:
+        gone = [
+            wt
+            for wt in self.repo.worktrees
+            if not wt.is_anchor and wt.remote_state in {"gone", "gone_merged"}
+        ]
+        if not gone:
+            self.show_message_modal(
+                "Clean Gone Worktrees",
+                "No worktrees with deleted remote branches (GONE) found.\n\nPress [f] to fetch & prune remotes first if needed.",
+            )
+            return
+
+        selected = [not wt.is_dirty for wt in gone]
+        delete_branches = True
+        cursor = 0
+
+        while True:
+            self.draw_active_screen()
+            sh, sw = self.stdscr.getmaxyx()
+            mw = min(76, max(54, sw - 6))
+            list_h = min(len(gone), max(4, sh - 12))
+            mh = list_h + 9
+            win = self._centered_modal(mh, mw)
+            win.erase()
+            b_attr = curses.color_pair(C_YELLOW) | curses.A_BOLD
+            draw_box(win, f"Clean Gone Worktrees ({sum(selected)}/{len(gone)} selected)", b_attr, b_attr)
+
+            safe_addnstr(
+                win,
+                2,
+                3,
+                "Space: toggle   a: all clean   b: toggle local branch delete",
+                mw - 6,
+                curses.A_DIM,
+            )
+            offset = max(0, cursor - list_h + 1)
+            for row in range(list_h):
+                i = offset + row
+                if i >= len(gone):
+                    break
+                wt = gone[i]
+                chk = "☑" if selected[i] else "☐"
+                dirty_tag = f" [DIRTY: {wt.changes}]" if wt.is_dirty else " [clean]"
+                line = f"{chk} {wt.branch} ({wt.remote_label}){dirty_tag}"
+                attr = (curses.color_pair(C_SELECTED) | curses.A_BOLD) if i == cursor else (
+                    curses.color_pair(C_YELLOW) if wt.is_dirty else curses.color_pair(C_RED)
+                )
+                safe_addnstr(win, 4 + row, 3, trunc(line, mw - 6), mw - 6, attr)
+
+            b_chk = "☑" if delete_branches else "☐"
+            safe_addnstr(
+                win,
+                mh - 4,
+                3,
+                f"{b_chk} Also delete local branches [b]",
+                mw - 6,
+                curses.A_BOLD,
+            )
+            footer = "[Enter] Remove Selected   [Esc] Cancel"
+            safe_addnstr(win, mh - 2, 3, footer, mw - 6, curses.A_DIM)
+
+            win.noutrefresh()
+            curses.doupdate()
+
+            key = self.stdscr.getch()
+            if key == -1 or key == curses.KEY_RESIZE:
+                continue
+            if key == 27:
+                return
+            if key in (curses.KEY_UP, ord("k")):
+                cursor = (cursor - 1) % len(gone)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                cursor = (cursor + 1) % len(gone)
+            elif key == ord(" "):
+                selected[cursor] = not selected[cursor]
+            elif key in (ord("a"), ord("A")):
+                selected = [not wt.is_dirty for wt in gone]
+            elif key in (ord("b"), ord("B")):
+                delete_branches = not delete_branches
+            elif key in (10, 13):
+                targets = [wt for wt, sel in zip(gone, selected) if sel]
+                if not targets:
+                    return
+                has_dirty = any(wt.is_dirty for wt in targets)
+                if has_dirty:
+                    ok_dirty = self.show_confirm_modal(
+                        "Dirty Worktrees Selected",
+                        "Some selected worktrees have uncommitted changes and will be FORCE-removed.\nProceed?",
+                        confirm_label="Force Clean",
+                        danger=True,
+                        default_confirm=False,
+                    )
+                    if not ok_dirty:
+                        continue
+                break
+
+        def do_clean() -> Tuple[int, List[str]]:
+            removed = 0
+            errors: List[str] = []
+            for wt in targets:
+                ok, msg, _ = self.repo.remove_worktree(
+                    wt,
+                    force=wt.is_dirty,
+                    branch_mode="local" if delete_branches else "keep",
+                )
+                if ok:
+                    removed += 1
+                else:
+                    errors.append(f"{wt.branch}: {msg.splitlines()[0]}")
+            return removed, errors
+
+        removed, errors = self.run_with_progress(
+            "Cleaning Gone Worktrees",
+            f"Removing {len(targets)} worktree(s)…",
+            do_clean,
+        )  # type: ignore[misc]
+        self.refresh_keep_selection()
+        if errors:
+            self.show_message_modal(
+                "Clean Completed With Errors",
+                f"Removed {removed}/{len(targets)} worktree(s).\n\nErrors:\n" + "\n".join(errors),
+                error=True,
+            )
+        else:
+            self.set_toast(f"Cleaned {removed} gone worktree(s).")
+
+    def action_shell(self) -> None:
+        wt = self.current_worktree()
+        if wt is None or not wt.path.exists():
+            self.set_toast("Selected worktree path does not exist.", error=True)
+            return
+
+        shell = os.environ.get("SHELL", "/bin/bash")
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            print(f"\033[1;36m[wtm]\033[0m Shell in \033[1m{wt.path}\033[0m (type 'exit' to return)")
+            run_cmd([shell], cwd=wt.path, capture=False)
+        finally:
+            curses.reset_prog_mode()
+            curses.curs_set(0)
+            self.stdscr.keypad(True)
+            self.stdscr.clearok(True)
+            self.refresh_keep_selection()
+
+    def action_link(self) -> None:
+        wt = self.current_worktree()
+        if wt is None:
+            return
+        ok, msg = self.repo.link_current(wt)
+        self.refresh_keep_selection()
+        if ok:
+            self.set_toast(msg)
+        else:
+            self.show_message_modal("Link Failed", msg, error=True)
+
+    def action_upstream(self) -> None:
+        wt = self.current_worktree()
+        if wt is None or wt.is_anchor or wt.detached:
+            self.set_toast("Select a branch worktree to set upstream.", error=True)
+            return
+        suggested = wt.upstream or (f"{self.repo.remote}/{wt.branch}" if self.repo.remote else "")
+        res = self.show_form_modal(
+            f"Set Upstream — {wt.branch}",
+            [{"label": "Upstream ref (e.g. origin/branch):", "default": suggested, "required": "1"}],
+            submit_label="Set Upstream",
+        )
+        if res is None:
+            return
+        ok, msg = self.repo.set_upstream(wt, res[0])
+        self.refresh_keep_selection()
+        if ok:
+            self.set_toast(msg)
+        else:
+            self.show_message_modal("Set Upstream Failed", msg, error=True)
+
+    def action_fetch(self) -> None:
+        ok, msg = self.run_with_progress(
+            "Fetching Remotes",
+            "Running git fetch --all --prune --prune-tags…",
+            self.repo.fetch_all,
+        )  # type: ignore[misc]
+        self.refresh_keep_selection()
+        if ok:
+            self.set_toast(msg)
+        else:
+            self.show_message_modal("Fetch Failed", msg, error=True)
+
+    def action_prune(self) -> None:
+        ok, msg = self.run_with_progress(
+            "Pruning Worktree Metadata",
+            "Running git worktree prune --verbose…",
+            self.repo.prune_metadata,
+        )  # type: ignore[misc]
+        self.refresh_keep_selection()
+        self.show_message_modal("Worktree Prune", msg, error=not ok)
+
+    def _action_batch_remove(self, targets: List[Worktree], *, force_default: bool = False) -> None:
+        branch_modes = ["keep", "local", "all"]
+        mode_labels = [
+            "Keep branches [n]",
+            "Delete local branches [y]",
+            f"Delete local + remote ({self.repo.remote}) branches [a]",
+        ]
+        mode_idx = 1 if all(wt.remote_state in {"gone", "gone_merged"} for wt in targets) else 0
+        force = force_default
+        dirty_cnt = sum(1 for wt in targets if wt.is_dirty)
+        focus_row = 4 if force_default else 0
+        focus_confirm = not (force_default and dirty_cnt > 0)
+
+        while True:
+            self.draw_active_screen()
+            sh, sw = self.stdscr.getmaxyx()
+            mw = min(74, max(52, sw - 6))
+            preview = targets[:4]
+            extra = len(targets) - len(preview)
+            mh = min(sh - 2, 13 + len(preview) + (1 if extra > 0 else 0) + (1 if dirty_cnt else 0))
+            win = self._centered_modal(mh, mw)
+            win.erase()
+            b_attr = curses.color_pair(C_RED if force else C_YELLOW) | curses.A_BOLD
+            title = f"{'FORCE ' if force else ''}Remove {len(targets)} Selected Worktrees"
+            draw_box(win, title, b_attr, b_attr)
+
+            y = 2
+            for wt in preview:
+                d_tag = f" [DIRTY: {wt.changes}]" if wt.is_dirty else " [clean]"
+                safe_addnstr(
+                    win,
+                    y,
+                    3,
+                    trunc(f"• {wt.branch} ({wt.remote_label}){d_tag}", mw - 6),
+                    mw - 6,
+                    curses.color_pair(C_YELLOW) if wt.is_dirty else curses.color_pair(C_CYAN),
+                )
+                y += 1
+            if extra > 0:
+                safe_addnstr(win, y, 5, f"… and {extra} more", mw - 8, curses.A_DIM)
+                y += 1
+
+            if dirty_cnt:
+                safe_addnstr(
+                    win,
+                    y,
+                    3,
+                    trunc(f"⚠ {dirty_cnt} worktree(s) have uncommitted changes!", mw - 6),
+                    mw - 6,
+                    curses.color_pair(C_RED) | curses.A_BOLD,
+                )
+                y += 1
+
+            y += 1
+            safe_addnstr(win, y, 3, "Branch cleanup:", mw - 6, curses.A_BOLD)
+            y += 1
+            for i, lbl in enumerate(mode_labels):
+                if i == 2 and not self.repo.remote:
+                    continue
+                radio = "◉" if mode_idx == i else "○"
+                attr = (curses.color_pair(C_SELECTED) | curses.A_BOLD) if focus_row == i else 0
+                safe_addnstr(win, y, 5, trunc(f"{radio} {lbl}", mw - 8), mw - 8, attr)
+                y += 1
+
+            y += 1
+            chk = "☑" if force else "☐"
+            f_attr = (
+                curses.color_pair(C_SELECTED) | curses.A_BOLD
+                if focus_row == 3
+                else (curses.color_pair(C_RED) | curses.A_BOLD if force else 0)
+            )
+            safe_addnstr(win, y, 3, f"{chk} Force remove (--force) [f]", mw - 6, f_attr)
+
+            c_btn = f" {'FORCE ' if force else ''}REMOVE {len(targets)} "
+            x_btn = " Cancel "
+            total_w = len(c_btn) + 4 + len(x_btn)
+            bx = max(2, (mw - total_w) // 2)
+            c_attr = (
+                curses.color_pair(C_BTN_DANGER) | curses.A_BOLD
+                if (focus_row == 4 and focus_confirm)
+                else curses.color_pair(C_RED)
+            )
+            x_attr = (
+                curses.color_pair(C_BTN_ACTIVE) | curses.A_BOLD
+                if (focus_row == 4 and not focus_confirm)
+                else curses.A_DIM
+            )
+            safe_addnstr(win, mh - 2, bx, c_btn, len(c_btn), c_attr)
+            safe_addnstr(win, mh - 2, bx + len(c_btn) + 4, x_btn, len(x_btn), x_attr)
+
+            win.noutrefresh()
+            curses.doupdate()
+
+            key = self.stdscr.getch()
+            if key == -1 or key == curses.KEY_RESIZE:
+                continue
+            if key == 27:
+                return
+            if key in (ord("n"), ord("N")):
+                mode_idx = 0
+            elif key in (ord("y"), ord("Y")):
+                mode_idx = 1
+            elif key in (ord("a"), ord("A")) and self.repo.remote:
+                mode_idx = 2
+            elif key in (ord("f"), ord("F")):
+                force = not force
+            elif key in (curses.KEY_UP, ord("k")):
+                focus_row = (focus_row - 1) % 5
+                if focus_row == 2 and not self.repo.remote:
+                    focus_row = 1
+            elif key in (curses.KEY_DOWN, ord("j"), 9):
+                focus_row = (focus_row + 1) % 5
+                if focus_row == 2 and not self.repo.remote:
+                    focus_row = 3
+            elif key in (curses.KEY_LEFT, curses.KEY_RIGHT, ord("h"), ord("l")) and focus_row == 4:
+                focus_confirm = not focus_confirm
+            elif key == ord(" "):
+                if focus_row in (0, 1, 2):
+                    mode_idx = focus_row
+                elif focus_row == 3:
+                    force = not force
+            elif key in (10, 13):
+                if focus_row == 4 and not focus_confirm:
+                    return
+                break
+
+        bmode = branch_modes[mode_idx]
+
+        def do_batch() -> Tuple[int, List[str]]:
+            removed = 0
+            errors: List[str] = []
+            for wt in targets:
+                ok, msg, _ = self.repo.remove_worktree(wt, force=force, branch_mode=bmode)
+                if ok:
+                    removed += 1
+                    self.marked_paths.discard(wt.path)
+                else:
+                    errors.append(f"{wt.branch}: {msg.splitlines()[0]}")
+            return removed, errors
+
+        removed, errors = self.run_with_progress(
+            "Removing Worktrees",
+            f"Removing {len(targets)} selected worktree(s)…",
+            do_batch,
+        )  # type: ignore[misc]
+        self.refresh_keep_selection()
+        if errors:
+            self.show_message_modal(
+                "Batch Remove Completed With Errors",
+                f"Removed {removed}/{len(targets)} worktree(s).\n\nErrors:\n" + "\n".join(errors),
+                error=True,
+            )
+        else:
+            self.set_toast(f"Removed {removed} worktree(s).")
+
+    def action_pull(self) -> None:
+        targets = self.target_worktrees()
+        if not targets:
+            return
+        if len(targets) == 1:
+            wt = targets[0]
+            if wt.is_anchor or wt.detached:
+                self.set_toast("Select a branch worktree to git pull.", error=True)
+                return
+            ok, msg = self.run_with_progress(
+                f"Git Pull — {wt.branch}",
+                f"Running git pull in {wt.rel_path}…",
+                lambda: self.repo.pull_worktree(wt),
+            )  # type: ignore[misc]
+            self.refresh_keep_selection()
+            if ok:
+                first_line = msg.splitlines()[-1] if msg else "Up to date."
+                if len(msg.splitlines()) > 2:
+                    self.show_message_modal(f"Git Pull — {wt.branch}", msg)
+                else:
+                    self.set_toast(f"{wt.branch}: {first_line}")
+            else:
+                self.show_message_modal(f"Git Pull Failed — {wt.branch}", msg, error=True)
+            return
+
+        # Batch pull for multi-selected worktrees
+        valid = [wt for wt in targets if not wt.is_anchor and not wt.detached]
+        if not valid:
+            self.set_toast("No pullable branch worktrees in selection.", error=True)
+            return
+
+        def do_pull_all() -> Tuple[int, List[str], List[str]]:
+            ok_cnt = 0
+            ok_lines: List[str] = []
+            err_lines: List[str] = []
+            for wt in valid:
+                ok, msg = self.repo.pull_worktree(wt)
+                summary = msg.splitlines()[-1] if msg else ("ok" if ok else "failed")
+                if ok:
+                    ok_cnt += 1
+                    ok_lines.append(f"✔ {wt.branch}: {summary}")
+                else:
+                    err_lines.append(f"✘ {wt.branch}: {summary}")
+            return ok_cnt, ok_lines, err_lines
+
+        ok_cnt, ok_lines, err_lines = self.run_with_progress(
+            "Batch Git Pull",
+            f"Pulling {len(valid)} selected worktree(s)…",
+            do_pull_all,
+        )  # type: ignore[misc]
+        self.marked_paths.clear()
+        self.refresh_keep_selection()
+        body = f"Pulled {ok_cnt}/{len(valid)} worktree(s):\n\n" + "\n".join(ok_lines + err_lines)
+        self.show_message_modal("Batch Git Pull Results", body, error=bool(err_lines), wide=True)
+
+    def action_merge_default(self) -> None:
+        targets = [wt for wt in self.target_worktrees() if not wt.is_anchor and not wt.detached]
+        if not targets:
+            self.set_toast("Select a branch worktree to merge into.", error=True)
+            return
+        if not self.repo.default_branch:
+            self.show_message_modal("Merge Unavailable", "Could not detect default branch (master/main).", error=True)
+            return
+        src = f"{self.repo.remote}/{self.repo.default_branch}" if self.repo.remote else self.repo.default_branch
+        names = ", ".join(wt.branch for wt in targets[:5])
+        if len(targets) > 5:
+            names += f" (+{len(targets) - 5} more)"
+        if not self.show_confirm_modal(
+            f"Merge from {src}",
+            f"Run 'git merge {src}' in:\n{names}\n\n(Tip: press F5 first if you want the latest remote {src}.)",
+            confirm_label="Merge",
+            cancel_label="Cancel",
+            default_confirm=True,
+        ):
+            return
+
+        if len(targets) == 1:
+            wt = targets[0]
+            ok, msg = self.run_with_progress(
+                f"Merging {src}",
+                f"Running git merge {src} in {wt.branch}…",
+                lambda: self.repo.merge_from_default(wt),
+            )  # type: ignore[misc]
+            self.refresh_keep_selection()
+            if ok:
+                if len(msg.splitlines()) > 2:
+                    self.show_message_modal(f"Merged {src} → {wt.branch}", msg)
+                else:
+                    self.set_toast(f"{wt.branch}: {msg.splitlines()[-1]}")
+            else:
+                self.show_message_modal(f"Merge Failed / Conflicts — {wt.branch}", msg, error=True, wide=True)
+            return
+
+        def do_merge_all() -> Tuple[int, List[str], List[str]]:
+            ok_cnt = 0
+            ok_lines: List[str] = []
+            err_lines: List[str] = []
+            for wt in targets:
+                ok, msg = self.repo.merge_from_default(wt)
+                summary = msg.splitlines()[-1] if msg else ("ok" if ok else "failed")
+                if ok:
+                    ok_cnt += 1
+                    ok_lines.append(f"✔ {wt.branch}: {summary}")
+                else:
+                    err_lines.append(f"✘ {wt.branch}: {summary}")
+            return ok_cnt, ok_lines, err_lines
+
+        ok_cnt, ok_lines, err_lines = self.run_with_progress(
+            f"Batch Merge {src}",
+            f"Merging {src} into {len(targets)} worktree(s)…",
+            do_merge_all,
+        )  # type: ignore[misc]
+        self.marked_paths.clear()
+        self.refresh_keep_selection()
+        body = f"Merged {ok_cnt}/{len(targets)} worktree(s):\n\n" + "\n".join(ok_lines + err_lines)
+        self.show_message_modal(f"Batch Merge ({src})", body, error=bool(err_lines), wide=True)
+
+    def action_commit(self) -> None:
+        wt = self.current_worktree()
+        if wt is None or wt.is_anchor:
+            self.set_toast("Select a worktree to commit changes.", error=True)
+            return
+        if not wt.is_dirty:
+            self.show_message_modal(f"Commit — {wt.branch}", "Working tree is clean — nothing to commit.")
+            return
+
+        # Interactive commit modal: message input + stage-all toggle
+        msg_val = ""
+        cursor = 0
+        stage_all = True
+        curses.curs_set(1)
+        try:
+            while True:
+                self.draw_active_screen()
+                sh, sw = self.stdscr.getmaxyx()
+                mw = min(74, max(48, sw - 6))
+                mh = 12
+                win = self._centered_modal(mh, mw)
+                win.erase()
+                b_attr = curses.color_pair(C_CYAN) | curses.A_BOLD
+                draw_box(win, f"Git Commit — {wt.branch}", b_attr, b_attr)
+
+                safe_addnstr(win, 2, 3, f"Changes: {wt.changes}", mw - 6, curses.color_pair(C_YELLOW) | curses.A_BOLD)
+                chk = "☑" if stage_all else "☐"
+                safe_addnstr(
+                    win,
+                    3,
+                    3,
+                    f"{chk} Stage all changes before commit (git add -A)  [Tab to toggle]",
+                    mw - 6,
+                    curses.A_BOLD if stage_all else curses.A_DIM,
+                )
+                safe_addnstr(win, 5, 3, "Commit message:", mw - 6, curses.color_pair(C_CYAN) | curses.A_BOLD)
+
+                box_w = mw - 6
+                view_start = max(0, cursor - (box_w - 3))
+                shown = msg_val[view_start : view_start + box_w - 2]
+                safe_addnstr(
+                    win,
+                    6,
+                    3,
+                    (" " + shown).ljust(box_w),
+                    box_w,
+                    curses.color_pair(C_SELECTED) | curses.A_BOLD,
+                )
+                safe_addnstr(
+                    win,
+                    mh - 2,
+                    3,
+                    trunc("[Enter] Commit   [Tab] Toggle stage-all   [Esc] Cancel", mw - 6),
+                    mw - 6,
+                    curses.A_DIM,
+                )
+
+                win.noutrefresh()
+                curses.doupdate()
+                try:
+                    cy = win.getbegyx()[0] + 6
+                    cx = min(win.getbegyx()[1] + 4 + (cursor - view_start), win.getbegyx()[1] + mw - 4)
+                    curses.setsyx(cy, cx)
+                    curses.doupdate()
+                except curses.error:
+                    pass
+
+                key = self.stdscr.getch()
+                if key == -1 or key == curses.KEY_RESIZE:
+                    continue
+                if key == 27:
+                    return
+                if key == 9:
+                    stage_all = not stage_all
+                elif key in (10, 13):
+                    if not msg_val.strip():
+                        continue
+                    break
+                elif key == curses.KEY_LEFT:
+                    cursor = max(0, cursor - 1)
+                elif key == curses.KEY_RIGHT:
+                    cursor = min(len(msg_val), cursor + 1)
+                elif key in (curses.KEY_HOME, 1):
+                    cursor = 0
+                elif key in (curses.KEY_END, 5):
+                    cursor = len(msg_val)
+                elif key in (curses.KEY_BACKSPACE, 127, 8):
+                    if cursor > 0:
+                        msg_val = msg_val[: cursor - 1] + msg_val[cursor:]
+                        cursor -= 1
+                elif key == curses.KEY_DC:
+                    if cursor < len(msg_val):
+                        msg_val = msg_val[:cursor] + msg_val[cursor + 1 :]
+                elif key == 21:
+                    msg_val = ""
+                    cursor = 0
+                elif 32 <= key <= 126:
+                    msg_val = msg_val[:cursor] + chr(key) + msg_val[cursor:]
+                    cursor += 1
+        finally:
+            curses.curs_set(0)
+
+        ok, out = self.run_with_progress(
+            f"Committing — {wt.branch}",
+            "Running git commit…",
+            lambda: self.repo.commit_worktree(wt, msg_val, stage_all=stage_all),
+        )  # type: ignore[misc]
+        self.refresh_keep_selection()
+        if ok:
+            self.set_toast(out.splitlines()[0] if out else "Committed.")
+        else:
+            self.show_message_modal(f"Commit Failed — {wt.branch}", out, error=True)
+
+    def action_open_detail(self) -> None:
+        wt = self.current_worktree()
+        if wt is None:
+            return
+        self.detail_wt_path = wt.path
+        self._detail_file_idx = 0
+        self._detail_file_scroll = 0
+        self._reload_detail_snapshot()
+        self._start_detail_live_check(wt)
+        self.run_detail_screen()
+
+    def run_detail_screen(self) -> None:
+        self.stdscr.timeout(100)
+        try:
+            while self.detail_wt_path is not None:
+                if (
+                    self._detail_live.get("kind") == "loading"
+                    or self._detail_pr.get("kind") == "loading"
+                ):
+                    self._spin_idx += 1
+
+                self.draw_detail()
+                curses.doupdate()
+
+                key = self.stdscr.getch()
+                if key == -1 or key == curses.KEY_RESIZE:
+                    continue
+
+                wt = self.current_worktree()
+                if wt is None:
+                    self.detail_wt_path = None
+                    return
+
+                files: List[Tuple[str, str]] = self._detail_snap.get("changed_files", [])  # type: ignore[assignment]
+
+                # Back to main list
+                if key in (27, curses.KEY_F12, ord("q"), ord("Q"), curses.KEY_BACKSPACE, 127, 8):
+                    self.detail_wt_path = None
+                    return
+                elif key in (curses.KEY_UP, ord("k")) and files:
+                    self._detail_file_idx = (self._detail_file_idx - 1) % len(files)
+                elif key in (curses.KEY_DOWN, ord("j")) and files:
+                    self._detail_file_idx = (self._detail_file_idx + 1) % len(files)
+                elif key == ord(" ") and files:
+                    xy, fname = files[self._detail_file_idx]
+                    ok, msg = self.repo.toggle_stage_file(wt, xy, fname)
+                    self.refresh_keep_selection()
+                    self.set_toast(msg, error=not ok)
+                elif key in (10, 13) and files:
+                    xy, fname = files[self._detail_file_idx]
+                    diff_txt = self.repo.file_diff(wt, xy, fname)
+                    self.show_message_modal(f"Diff — {fname} [{xy}]", diff_txt, wide=True, colorize_diff=True)
+                elif key in (ord("d"), ord("D"), curses.KEY_DC) and files:
+                    xy, fname = files[self._detail_file_idx]
+                    action_desc = (
+                        f"Permanently DELETE untracked file/dir:\n  {fname}"
+                        if xy == "??"
+                        else f"Discard all uncommitted (staged & unstaged) changes to:\n  {fname}  [{xy}]"
+                    )
+                    if self.show_confirm_modal(
+                        "Revert File Changes?",
+                        f"{action_desc}\n\nThis cannot be undone.",
+                        confirm_label="Revert",
+                        cancel_label="Cancel",
+                        danger=True,
+                        default_confirm=False,
+                    ):
+                        ok, msg = self.repo.revert_file(wt, xy, fname)
+                        self.refresh_keep_selection()
+                        if ok:
+                            self.set_toast(msg)
+                        else:
+                            self.show_message_modal("Revert Failed", msg, error=True)
+                elif key in (curses.KEY_F1, ord("?"), ord("h")):
+                    self.action_help()
+                elif key in (curses.KEY_F2, ord("t"), ord("T")):
+                    self.action_open_graph()
+                elif key in (curses.KEY_F3, ord("p")):
+                    self.action_pull()
+                elif key in (curses.KEY_F4, ord("m")):
+                    self.action_merge_default()
+                elif key in (curses.KEY_F5, ord("f"), ord("r")):
+                    self.action_fetch()
+                    cur = self.current_worktree()
+                    if cur is not None:
+                        self._start_detail_live_check(cur)
+                elif key in (curses.KEY_F6, ord("u")):
+                    self.action_upstream()
+                elif key in (curses.KEY_F7, ord("C")):
+                    self.action_commit()
+                elif key in (curses.KEY_F8, ord("x")):
+                    self.action_remove(force_default=False)
+                elif key in (curses.KEY_F9, ord("X")):
+                    self.action_remove(force_default=True)
+                elif key in (curses.KEY_F10, ord("l")):
+                    self.action_link()
+                elif key in (curses.KEY_F11, ord("s")):
+                    self.action_shell()
+                elif key == ord("u"):
+                    self.action_upstream()
+                elif key in (ord("o"), ord("O")):
+                    pr = self._detail_pr
+                    if pr.get("kind") in {"open", "draft"}:
+                        body = (
+                            f"PR #{pr.get('number')}: {pr.get('title')}\n\n"
+                            f"Branch : {wt.branch}  →  {pr.get('base') or '?'}\n"
+                            f"Draft  : {pr.get('draft')}\n"
+                            f"Review : {pr.get('review')}\n"
+                            f"URL    : {pr.get('url')}"
+                        )
+                        self.show_message_modal(f"Open PR #{pr.get('number')}", body, wide=True)
+                    else:
+                        self.set_toast(f"PR status: {pr.get('msg') or 'No open PR'}")
+        finally:
+            self.stdscr.timeout(120)
+
+    def action_open_graph(self) -> None:
+        wt = self.current_worktree()
+        if wt is None:
+            return
+        self._graph_scope = "branch+default"
+        self._graph_limit = 250
+        self._graph_search = ""
+        self._graph_search_mode = False
+        self._graph_stat_cache.clear()
+        self.run_with_progress(
+            "Loading Git Tree Graph",
+            f"Building commit graph for {wt.branch}…",
+            self._load_graph,
+        )
+        self.in_graph_view = True
+        self.run_graph_screen()
+
+    def run_graph_screen(self) -> None:
+        scopes = ("branch+default", "branch", "all")
+        try:
+            while self.in_graph_view:
+                self.draw_graph()
+                curses.doupdate()
+
+                key = self.stdscr.getch()
+                if key == -1 or key == curses.KEY_RESIZE:
+                    continue
+
+                if self._graph_search_mode:
+                    if key == 27:
+                        self._graph_search = ""
+                        self._graph_search_mode = False
+                        self._graph_idx = 0
+                    elif key in (10, 13):
+                        self._graph_search_mode = False
+                    elif key in (curses.KEY_BACKSPACE, 127, 8):
+                        self._graph_search = self._graph_search[:-1]
+                        self._graph_idx = 0
+                    elif 32 <= key <= 126:
+                        self._graph_search += chr(key)
+                        self._graph_idx = 0
+                    continue
+
+                wt = self.current_worktree()
+                if wt is None:
+                    self.in_graph_view = False
+                    return
+
+                rows = self._graph_visible_rows()
+                if key in (27, curses.KEY_F12, ord("q"), ord("Q")):
+                    if key == 27 and self._graph_search:
+                        self._graph_search = ""
+                        self._graph_idx = 0
+                    else:
+                        self.in_graph_view = False
+                        return
+                elif key in (curses.KEY_UP, ord("k")):
+                    self._graph_move(-1)
+                elif key in (curses.KEY_DOWN, ord("j")):
+                    self._graph_move(1)
+                elif key == curses.KEY_PPAGE:
+                    self._graph_move(-12)
+                elif key == curses.KEY_NPAGE:
+                    self._graph_move(12)
+                elif key == curses.KEY_HOME:
+                    self._graph_idx = 0
+                    for i, r in enumerate(rows):
+                        if r["sha"]:
+                            self._graph_idx = i
+                            break
+                elif key in (curses.KEY_END, ord("G")):
+                    for i in range(len(rows) - 1, -1, -1):
+                        if rows[i]["sha"]:
+                            self._graph_idx = i
+                            break
+                elif key == ord("/"):
+                    self._graph_search_mode = True
+                elif key in (10, 13, curses.KEY_F2) and rows and self._graph_idx < len(rows):
+                    sel = rows[self._graph_idx]
+                    if sel["sha"]:
+                        patch = self.repo.commit_patch(wt, sel["sha"])
+                        self.show_message_modal(
+                            f"Commit {sel['short']} — {trunc(sel['subject'], 48)}",
+                            patch,
+                            wide=True,
+                            colorize_diff=True,
+                        )
+                elif key in (curses.KEY_F3, ord("a"), ord("A")):
+                    nxt = scopes[(scopes.index(self._graph_scope) + 1) % len(scopes)]
+                    self._graph_scope = nxt
+                    self._load_graph()
+                    self.set_toast(f"Graph scope: {nxt}")
+                elif key in (curses.KEY_F4, ord("+"), ord("=")):
+                    self._graph_limit += 250
+                    self.run_with_progress(
+                        "Loading More Commits",
+                        f"Loading up to {self._graph_limit} commits…",
+                        self._load_graph,
+                    )
+                elif key in (curses.KEY_F5, ord("r"), ord("f")):
+                    self._graph_stat_cache.clear()
+                    self._load_graph()
+                    self.set_toast("Graph refreshed.")
+                elif key in (curses.KEY_F1, ord("?"), ord("h")):
+                    self.action_help()
+        finally:
+            self.in_graph_view = False
+
+    def action_help(self) -> None:
+        help_text = "\n".join(
+            [
+                "=== Main List — Commands & Underlying Operations ===",
+                "  F1 / ?        Show this Help & Command Reference",
+                "  F2 / a        Add worktree:",
+                "                  git -C .anchor worktree add [-b <br>] <path> [<start>]",
+                "                  git branch --set-upstream-to=<remote>/<br> <br> (if remote exists)",
+                "                  copies <root>/.base/* into the new worktree",
+                "  F3 / p        Pull (current or multi-selected):",
+                "                  git -C <wt> pull",
+                "  F4 / m        Merge from default branch (current or multi-selected):",
+                "                  git -C <wt> merge <remote>/<default>",
+                "  F5 / f / r    Fetch & prune remotes:",
+                "                  git -C .anchor fetch --all --prune --prune-tags",
+                "  F6 / t        Open Git Tree Graph:",
+                "                  git -C <wt> log --topo-order <refs>  |  git show --stat --patch <sha>",
+                "  F7 / C        Commit changes:",
+                "                  [optional] git -C <wt> add -A",
+                "                  git -C <wt> commit -m <msg>",
+                "  F8 / x        Remove worktree(s) (with branch cleanup options):",
+                "                  removes copied .base/* entries from <wt> (without following symlinks)",
+                "                  git -C .anchor worktree remove <wt>",
+                "                  [local]  git -C .anchor branch -d <br> (fallback: branch -D <br>)",
+                "                  [remote] git -C .anchor push <remote> --delete <br>",
+                "  F9 / X        Force remove worktree(s):",
+                "                  same as Remove, using: git -C .anchor worktree remove --force <wt>",
+                "  F10 / c       Batch clean GONE worktrees:",
+                "                  runs Remove (with --force if dirty) on selected GONE worktrees",
+                "  F11 / s       Open interactive shell ($SHELL) with cwd=<wt>",
+                "  F12 / q / Esc Clear filter/selection, or exit wtm",
+                "  l             Update 'current' symlink: unlink <root>/current && ln -s <wt> <root>/current",
+                "  u             Set upstream: git -C <wt> branch --set-upstream-to=<ref> <br>",
+                "  P             Prune stale metadata: git -C .anchor worktree prune --verbose",
+                "",
+                "=== Navigation & Multi-Select ===",
+                "  ↑/↓ or k/j    Move cursor            PgUp/PgDn  Scroll page",
+                "  Space         Toggle multi-select    Ctrl+A / v Toggle all visible",
+                "  /             Live filter            Enter / i  Open Worktree Detail page",
+                "",
+                "=== Worktree Detail Page (Enter) ===",
+                "  Info checks:  git -C .anchor ls-remote --exit-code --heads <remote> refs/heads/<br>",
+                "                gh pr list --head <br> --state open --limit 1 --json ...",
+                "  Space         Stage / Unstage selected file:",
+                "                  git -C <wt> add -- <file>  /  git -C <wt> reset HEAD -- <file>",
+                "  Enter         View file diff: git -C <wt> diff [--cached] -- <file>",
+                "  d / Del       Revert selected file (after confirmation):",
+                "                  [untracked]   rm / shutil.rmtree(<wt>/<file>)",
+                "                  [newly added] git reset HEAD -- <file> && rm <wt>/<file>",
+                "                  [tracked]     git reset HEAD -- <file> && git checkout HEAD -- <file>",
+                "  o             Show open PR details & URL",
+                "  F2 / t        Open Git Tree Graph    F6 / u     Set upstream",
+                "  Esc / F12     Return to Main List",
+                "",
+                "=== Git Tree Graph Page (F2 / t) ===",
+                "  ↑/↓ or k/j    Navigate commits       Enter / F2 Full commit diff (git show)",
+                "  a / F3        Cycle scope (Branch+Default / Branch / All branches)",
+                "  + / F4        Load +250 more commits /          Search commits",
+                "  Esc / F12     Return to previous screen",
+                "",
+                "=== New Project Init (empty folder or folder with only .base/) ===",
+                "  git clone --no-checkout <url> .anchor && git -C .anchor switch --detach",
+                "  git -C .anchor fetch --all --prune --tags && git -C .anchor worktree add ...",
+                "  creates <root>/.base/ and copies .base/* into the initial worktree",
+                "",
+                "=== Remote Status Badges ===",
+                "  ● remote      Remote branch exists in refs/remotes/<remote>/<br>",
+                "  ✖ GONE·mrg    Upstream [gone] after fetch --prune AND merged into default",
+                "  ✖ GONE        Upstream [gone] after fetch --prune (e.g. squash-merged/deleted)",
+                "  ✓ merged      Local branch merged into <remote>/<default>",
+                "  ○ local       Local-only branch (no matching remote branch)",
+            ]
+        )
+        self.show_message_modal("wtm Help & Command Reference", help_text, wide=True)
+
+    # --- Main event loop ---
+
+    def run(self) -> int:
+        self.stdscr.timeout(120)
+        while True:
+            # Handle background startup fetch completion smoothly
+            if self._bg_done:
+                self._bg_fetching = False
+                self._bg_done = False
+                self.refresh_keep_selection()
+                if self._bg_result:
+                    ok, msg = self._bg_result
+                    self.set_toast(msg, error=not ok)
+
+            if self._bg_fetching:
+                self._spin_idx += 1
+
+            self.draw_main()
+            curses.doupdate()
+
+            key = self.stdscr.getch()
+            if key == -1 or key == curses.KEY_RESIZE:
+                continue
+
+            # Filter typing mode
+            if self.filter_mode:
+                if key == 27:  # Esc clears filter and exits filter mode
+                    self.filter_text = ""
+                    self.filter_mode = False
+                    self.selected_idx = 0
+                elif key in (10, 13):  # Enter keeps filter and exits typing mode
+                    self.filter_mode = False
+                elif key in (curses.KEY_BACKSPACE, 127, 8):
+                    self.filter_text = self.filter_text[:-1]
+                    self.selected_idx = 0
+                elif 32 <= key <= 126:
+                    self.filter_text += chr(key)
+                    self.selected_idx = 0
+                continue
+
+            vis = self.visible_worktrees()
+            n = len(vis)
+
+            if key in (ord("q"), ord("Q"), curses.KEY_F12):
+                return 0
+            elif key == 27:  # Esc: clear filter -> clear multi-select -> quit
+                if self.filter_text:
+                    self.filter_text = ""
+                    self.selected_idx = 0
+                elif self.marked_paths:
+                    self.marked_paths.clear()
+                    self.set_toast("Cleared selection.")
+                else:
+                    return 0
+            elif key in (curses.KEY_UP, ord("k")) and n:
+                self.selected_idx = (self.selected_idx - 1) % n
+            elif key in (curses.KEY_DOWN, ord("j")) and n:
+                self.selected_idx = (self.selected_idx + 1) % n
+            elif key == curses.KEY_PPAGE and n:
+                self.selected_idx = max(0, self.selected_idx - 10)
+            elif key == curses.KEY_NPAGE and n:
+                self.selected_idx = min(n - 1, self.selected_idx + 10)
+            elif key == curses.KEY_HOME and n:
+                self.selected_idx = 0
+            elif key in (curses.KEY_END, ord("G")) and n:
+                self.selected_idx = n - 1
+            elif key == ord(" ") and n:
+                wt = self.current_worktree()
+                if wt and not wt.is_anchor:
+                    if wt.path in self.marked_paths:
+                        self.marked_paths.remove(wt.path)
+                    else:
+                        self.marked_paths.add(wt.path)
+                    if self.selected_idx + 1 < n:
+                        self.selected_idx += 1
+            elif key in (1, ord("v")) and n:  # Ctrl+A or v: toggle select all visible non-anchor
+                selectable = [wt.path for wt in vis if not wt.is_anchor]
+                if selectable and all(p in self.marked_paths for p in selectable):
+                    for p in selectable:
+                        self.marked_paths.discard(p)
+                else:
+                    self.marked_paths.update(selectable)
+            elif key == ord("/"):
+                self.filter_mode = True
+            elif key in (10, 13, ord("i")):
+                self.action_open_detail()
+            elif key in (curses.KEY_F1, ord("?"), ord("h")):
+                self.action_help()
+            elif key in (curses.KEY_F2, ord("a")):
+                self.action_add()
+            elif key in (curses.KEY_F3, ord("p")):
+                self.action_pull()
+            elif key in (curses.KEY_F4, ord("m")):
+                self.action_merge_default()
+            elif key in (curses.KEY_F5, ord("f"), ord("r")):
+                self.action_fetch()
+            elif key in (curses.KEY_F6, ord("t"), ord("T")):
+                self.action_open_graph()
+            elif key in (curses.KEY_F7, ord("C")):
+                self.action_commit()
+            elif key in (curses.KEY_F8, ord("x")):
+                self.action_remove(force_default=False)
+            elif key in (curses.KEY_F9, ord("X")):
+                self.action_remove(force_default=True)
+            elif key in (curses.KEY_F10, ord("c")):
+                self.action_clean_gone()
+            elif key in (curses.KEY_F11, ord("s")):
+                self.action_shell()
+            elif key == ord("l"):
+                self.action_link()
+            elif key == ord("u"):
+                self.action_upstream()
+            elif key == ord("P"):
+                self.action_prune()
+
+
+# ---------------------------------------------------------------------------
+# Empty-folder bootstrap UI
+# ---------------------------------------------------------------------------
+
+
+def bootstrap_in_curses(stdscr, start: Path, fetch_on_start: bool) -> int:
+    init_colors()
+    curses.curs_set(0)
+    stdscr.keypad(True)
+
+    anchor = find_anchor(start)
+    if anchor is None:
+        # Create a minimal shell app to reuse modal dialogs cleanly
+        class _InitUI(WTManApp):
+            def __init__(self, scr) -> None:
+                self.stdscr = scr
+                self.detail_wt_path = None
+
+            def draw_main(self) -> None:
+                self.stdscr.erase()
+                h, w = self.stdscr.getmaxyx()
+                hdr = f" WTM │ New Project Setup ({start.name}) "
+                safe_addnstr(self.stdscr, 0, 0, hdr.ljust(w), w, curses.color_pair(C_HEADER) | curses.A_BOLD)
+                self.stdscr.noutrefresh()
+
+        ui = _InitUI(stdscr)
+        if not ui.show_confirm_modal(
+            "Initialize New Worktree Project?",
+            f"Folder:\n{start}\n\nThis folder is empty. Set up a new Git worktree project (.anchor + initial worktree) here?",
+            confirm_label="Initialize",
+            cancel_label="Exit",
+            default_confirm=True,
+        ):
+            return 0
+
+        vals = ui.show_form_modal(
+            "New Worktree Project",
+            [
+                {"label": "Repository URL (SSH or HTTPS):", "default": "", "required": "1"},
+                {"label": "Initial branch (leave blank for remote default):", "default": ""},
+            ],
+            submit_label="Clone & Initialize",
+        )
+        if vals is None or not vals[0].strip():
+            return 0
+
+        url, branch = vals[0].strip(), vals[1].strip()
+        ok, msg, new_anchor = ui.run_with_progress(
+            "Initializing Project",
+            f"Cloning {url} into .anchor…",
+            lambda: init_empty_project(start, url, branch),
+        )  # type: ignore[misc]
+        if not ok or new_anchor is None:
+            ui.show_message_modal("Initialization Failed", msg, error=True)
+            return 1
+        anchor = new_anchor
+        fetch_on_start = False  # Already fetched during init
+
+    repo = WorktreeRepo(anchor)
+    app = WTManApp(stdscr, repo, fetch_on_start=fetch_on_start)
+    return app.run()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Interactive Git worktree TUI manager.")
+    parser.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="start without background git fetch --all --prune",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("wtm is interactive; run it from a terminal.", file=sys.stderr)
+        return 2
+
+    start = Path.cwd()
+    if find_anchor(start) is None:
+        non_base = [e for e in start.iterdir() if e.name != ".base"]
+        if non_base:
+            print(
+                f"Error: No .anchor directory found in {start} (and folder is not empty).\n"
+                "Run wtm inside a worktree project root or an empty folder to initialize one.",
+                file=sys.stderr,
+            )
+            return 1
+
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+
+    try:
+        return curses.wrapper(bootstrap_in_curses, start, not args.no_fetch)
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
