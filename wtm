@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import curses
 from dataclasses import dataclass
@@ -18,11 +19,15 @@ import sys
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
+import unicodedata
 
 
 # ---------------------------------------------------------------------------
 # Git & filesystem helpers
 # ---------------------------------------------------------------------------
+
+RESERVED_NAMES = frozenset({".anchor", ".base", "current"})
+NET_TIMEOUT = 60.0
 
 
 def run_cmd(
@@ -30,18 +35,67 @@ def run_cmd(
     cwd: Optional[Path] = None,
     *,
     capture: bool = True,
+    timeout: Optional[float] = None,
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        list(args),
-        cwd=cwd,
-        text=True,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.PIPE if capture else None,
-    )
+    cmd = list(args)
+    env = None
+    if capture:
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL if capture else None,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            cmd,
+            124,
+            stdout="",
+            stderr=f"Command timed out after {int(timeout or 0)}s: {' '.join(cmd[:4])}",
+        )
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=str(exc))
 
 
-def git(anchor: Path, args: Sequence[str]) -> subprocess.CompletedProcess:
-    return run_cmd(["git", "-C", str(anchor), *args], capture=True)
+def git(anchor: Path, args: Sequence[str], *, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    return run_cmd(["git", "-C", str(anchor), *args], capture=True, timeout=timeout)
+
+
+def validate_repo_url(url: str) -> Optional[str]:
+    u = url.strip()
+    if not u:
+        return "Repository URL cannot be empty."
+    if u.startswith("-") or u.lower().startswith("ext::"):
+        return f"Refusing unsafe repository URL: '{u}'"
+    return None
+
+
+def validate_branch_target(anchor: Path, root: Path, branch: str) -> Tuple[Optional[Path], Optional[str]]:
+    """Validate branch ref syntax, reserved names, and path containment within `root`."""
+    b = branch.strip()
+    if not b:
+        return None, "Branch name cannot be empty."
+    if b.startswith("-") or b.startswith("/") or "\\" in b:
+        return None, f"Invalid branch name: '{b}'"
+    parts = [p for p in b.split("/") if p]
+    if not parts or parts[0] in RESERVED_NAMES or any(p in {".", ".."} for p in parts):
+        return None, f"'{b}' uses a reserved or unsafe path component."
+    if git(anchor, ["check-ref-format", "--branch", b]).returncode != 0:
+        return None, f"Invalid Git branch name: '{b}'"
+    root_resolved = root.resolve()
+    target = (root_resolved / b).resolve()
+    if target == root_resolved or not target.is_relative_to(root_resolved):
+        return None, f"Worktree path escapes project root: '{b}'"
+    return target, None
 
 
 def cmd_error(result: subprocess.CompletedProcess) -> str:
@@ -140,6 +194,7 @@ class WorktreeRepo:
     def __init__(self, anchor: Path) -> None:
         self.anchor = anchor.resolve()
         self.root = self.anchor.parent
+        self._lock = threading.Lock()
         self.remote = self._detect_remote()
         self.default_branch = self._detect_default_branch()
         self.worktrees: List[Worktree] = []
@@ -174,14 +229,15 @@ class WorktreeRepo:
         if not self.remote:
             self.last_fetch_error = "No remote configured"
             return False, self.last_fetch_error
-        res = git(self.anchor, ["fetch", "--all", "--prune", "--prune-tags"])
-        self.default_branch = self._detect_default_branch()
-        if res.returncode == 0:
-            self.last_fetch_time = datetime.now().strftime("%H:%M:%S")
-            self.last_fetch_error = None
-            return True, f"Fetched & pruned at {self.last_fetch_time}"
-        self.last_fetch_error = cmd_error(res).splitlines()[-1]
-        return False, self.last_fetch_error
+        with self._lock:
+            res = git(self.anchor, ["fetch", "--all", "--prune", "--prune-tags"], timeout=NET_TIMEOUT)
+            self.default_branch = self._detect_default_branch()
+            if res.returncode == 0:
+                self.last_fetch_time = datetime.now().strftime("%H:%M:%S")
+                self.last_fetch_error = None
+                return True, f"Fetched & pruned at {self.last_fetch_time}"
+            self.last_fetch_error = cmd_error(res).splitlines()[-1]
+            return False, self.last_fetch_error
 
     def list_candidate_branches(self) -> List[str]:
         seen = set()
@@ -421,41 +477,93 @@ class WorktreeRepo:
     def add_worktree(self, branch: str, start_point: str = "") -> Tuple[bool, str]:
         branch = branch.strip()
         start = start_point.strip()
-        if not branch:
-            return False, "Branch name cannot be empty."
-        target = self.root / branch
-        if target.exists():
+        target, err = validate_branch_target(self.anchor, self.root, branch)
+        if err or target is None:
+            return False, err or "Invalid branch name."
+        if start.startswith("-"):
+            return False, f"Invalid start point: '{start}'"
+        if target.exists() or target.is_symlink():
             return False, f"Target path already exists:\n{target}"
 
         if not start and self.remote and self.default_branch:
             start = f"{self.remote}/{self.default_branch}"
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        git(self.anchor, ["switch", "--detach"])
+        with self._lock:
+            git(self.anchor, ["switch", "--detach"])
+            if self._ref_exists(f"refs/heads/{branch}"):
+                res = git(self.anchor, ["worktree", "add", "--", str(target), branch])
+            elif self.remote and self._ref_exists(f"refs/remotes/{self.remote}/{branch}"):
+                res = git(
+                    self.anchor,
+                    ["worktree", "add", "-b", branch, "--", str(target), f"{self.remote}/{branch}"],
+                )
+            elif start:
+                res = git(self.anchor, ["worktree", "add", "-b", branch, "--", str(target), start])
+            else:
+                res = git(self.anchor, ["worktree", "add", "-b", branch, "--", str(target)])
 
-        if self._ref_exists(f"refs/heads/{branch}"):
-            res = git(self.anchor, ["worktree", "add", str(target), branch])
-        elif self.remote and self._ref_exists(f"refs/remotes/{self.remote}/{branch}"):
-            res = git(
-                self.anchor,
-                ["worktree", "add", "-b", branch, str(target), f"{self.remote}/{branch}"],
-            )
-        elif start:
-            res = git(self.anchor, ["worktree", "add", "-b", branch, str(target), start])
-        else:
-            res = git(self.anchor, ["worktree", "add", "-b", branch, str(target)])
+            if res.returncode != 0:
+                return False, cmd_error(res)
 
-        if res.returncode != 0:
-            return False, cmd_error(res)
-
-        if self.remote and self._ref_exists(f"refs/remotes/{self.remote}/{branch}"):
-            git(target, ["branch", "--set-upstream-to", f"{self.remote}/{branch}", branch])
+            if self.remote and self._ref_exists(f"refs/remotes/{self.remote}/{branch}"):
+                git(target, ["branch", f"--set-upstream-to={self.remote}/{branch}", "--", branch])
 
         copied = copy_base_files(target, self.root)
         msg = f"Created worktree '{branch}' at {target.relative_to(self.root)}"
         if copied:
             msg += f" (+{len(copied)} base item{'s' if len(copied) != 1 else ''})"
         return True, msg
+
+    def _has_non_base_dirty_files(self, wt_path: Path) -> bool:
+        """Check if worktree has modified/untracked files outside untracked .base/ entries."""
+        if not wt_path.exists():
+            return False
+        base_dir = wt_base_dir(self.root)
+        base_names = {e.name for e in base_dir.iterdir()} if base_dir.is_dir() else set()
+        st = run_cmd(
+            ["git", "-C", str(wt_path), "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            capture=True,
+        )
+        if st.returncode != 0:
+            return True
+        tokens = st.stdout.split("\0")
+        i = 0
+        while i < len(tokens):
+            entry = tokens[i]
+            i += 1
+            if len(entry) < 4:
+                continue
+            xy = entry[:2]
+            rel = entry[3:]
+            if xy[0] in {"R", "C"} and i < len(tokens):
+                i += 1
+            top = rel.split("/", 1)[0]
+            # Only untracked entries matching .base/* can be safely cleaned before removal
+            if xy == "??" and top in base_names:
+                continue
+            return True
+        return False
+
+    def _remove_untracked_base_files(self, wt_path: Path) -> None:
+        """Remove .base/ entries from wt_path only if they are not tracked by Git."""
+        base_dir = wt_base_dir(self.root)
+        if not base_dir.is_dir():
+            return
+        for entry in sorted(base_dir.iterdir(), key=lambda p: p.name):
+            target = wt_path / entry.name
+            if not (target.exists() or target.is_symlink()):
+                continue
+            # Never delete a path tracked by git before removal
+            tracked = run_cmd(
+                ["git", "-C", str(wt_path), "ls-files", "--error-unmatch", "--", entry.name],
+                capture=True,
+            )
+            if tracked.returncode == 0:
+                continue
+            if target.is_symlink() or target.is_file():
+                target.unlink(missing_ok=True)
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
 
     def remove_worktree(
         self,
@@ -468,39 +576,64 @@ class WorktreeRepo:
         if wt.is_anchor:
             return False, "The .anchor directory cannot be removed.", False
 
-        remove_base_files(wt.path, self.root)
-        cmd = ["worktree", "remove"]
-        if force:
-            cmd.append("--force")
-        cmd.append(str(wt.path))
-
-        res = git(self.anchor, cmd)
-        if res.returncode != 0:
-            err = cmd_error(res)
-            can_force = not force and (
-                "modified or untracked" in err.lower()
-                or "use --force" in err.lower()
-                or "contains modified" in err.lower()
+        # Refuse non-force removal BEFORE deleting .base files if worktree has real dirty changes
+        if not force and self._has_non_base_dirty_files(wt.path):
+            return (
+                False,
+                "Worktree contains modified or untracked files (use --force to override).",
+                True,
             )
-            return False, err, can_force
 
-        notes = [f"Removed worktree {wt.rel_path}"]
-        branch = "" if wt.detached else wt.branch
-        if branch and branch_mode in {"local", "all"}:
-            d = git(self.anchor, ["branch", "-d", branch])
-            if d.returncode != 0:
-                d = git(self.anchor, ["branch", "-D", branch])
-            if d.returncode == 0:
-                notes.append(f"Deleted local branch '{branch}'")
+        with self._lock:
+            if force:
+                remove_base_files(wt.path, self.root)
             else:
-                notes.append(f"Could not delete local branch: {cmd_error(d)}")
+                self._remove_untracked_base_files(wt.path)
 
-        if branch and branch_mode == "all" and self.remote:
-            p = git(self.anchor, ["push", self.remote, "--delete", branch])
-            if p.returncode == 0:
-                notes.append(f"Deleted remote branch '{self.remote}/{branch}'")
-            else:
-                notes.append(f"Remote delete skipped/failed: {cmd_error(p)}")
+            cmd = ["worktree", "remove"]
+            if force:
+                cmd.append("--force")
+            cmd.extend(["--", str(wt.path)])
+
+            res = git(self.anchor, cmd)
+            if res.returncode != 0:
+                err = cmd_error(res)
+                can_force = not force and (
+                    "modified or untracked" in err.lower()
+                    or "use --force" in err.lower()
+                    or "contains modified" in err.lower()
+                )
+                return False, err, can_force
+
+            # Clean up dangling 'current' symlink if it pointed to the removed worktree
+            link = self.root / "current"
+            if link.is_symlink():
+                try:
+                    if link.resolve() == wt.path.resolve() or not link.exists():
+                        link.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            notes = [f"Removed worktree {wt.rel_path}"]
+            branch = "" if wt.detached else wt.branch
+            if branch and branch_mode in {"local", "all"}:
+                d = git(self.anchor, ["branch", "-d", "--", branch])
+                if d.returncode != 0 and force:
+                    d = git(self.anchor, ["branch", "-D", "--", branch])
+                if d.returncode == 0:
+                    notes.append(f"Deleted local branch '{branch}'")
+                else:
+                    notes.append(
+                        f"Kept unmerged local branch '{branch}' (use Force-Rm to force-delete): "
+                        f"{cmd_error(d).splitlines()[0]}"
+                    )
+
+            if branch and branch_mode == "all" and self.remote:
+                p = git(self.anchor, ["push", self.remote, "--delete", "--", branch], timeout=NET_TIMEOUT)
+                if p.returncode == 0:
+                    notes.append(f"Deleted remote branch '{self.remote}/{branch}'")
+                else:
+                    notes.append(f"Remote delete skipped/failed: {cmd_error(p)}")
 
         return True, "\n".join(notes), False
 
@@ -508,27 +641,37 @@ class WorktreeRepo:
         if wt.is_anchor:
             return False, "Cannot point 'current' symlink to .anchor."
         link = self.root / "current"
+        if link.exists() and not link.is_symlink():
+            return False, f"Refusing to overwrite non-symlink path: {link}"
+        tmp_link = self.root / f".current.tmp.{os.getpid()}"
         try:
-            if link.exists() or link.is_symlink():
-                link.unlink()
-            link.symlink_to(wt.path)
+            if tmp_link.exists() or tmp_link.is_symlink():
+                tmp_link.unlink()
+            tmp_link.symlink_to(wt.path)
+            os.replace(tmp_link, link)
             return True, f"Linked current -> {wt.rel_path}"
         except OSError as exc:
+            try:
+                if tmp_link.exists() or tmp_link.is_symlink():
+                    tmp_link.unlink()
+            except OSError:
+                pass
             return False, f"Failed to update symlink: {exc}"
 
     def set_upstream(self, wt: Worktree, upstream_ref: str) -> Tuple[bool, str]:
         if wt.is_anchor or wt.detached:
             return False, "Cannot set upstream on a detached worktree."
         upstream_ref = upstream_ref.strip()
-        if not upstream_ref:
-            return False, "Upstream ref cannot be empty."
-        res = git(wt.path, ["branch", f"--set-upstream-to={upstream_ref}", wt.branch])
+        if not upstream_ref or upstream_ref.startswith("-"):
+            return False, "Invalid upstream ref."
+        res = git(wt.path, ["branch", f"--set-upstream-to={upstream_ref}", "--", wt.branch])
         if res.returncode == 0:
             return True, f"Upstream for '{wt.branch}' set to '{upstream_ref}'"
         return False, cmd_error(res)
 
     def prune_metadata(self) -> Tuple[bool, str]:
-        res = git(self.anchor, ["worktree", "prune", "--verbose"])
+        with self._lock:
+            res = git(self.anchor, ["worktree", "prune", "--verbose"])
         out = (res.stdout + "\n" + res.stderr).strip()
         if res.returncode != 0:
             return False, cmd_error(res)
@@ -539,7 +682,7 @@ class WorktreeRepo:
             return False, "Cannot git pull on anchor or detached worktree."
         if not wt.path.exists():
             return False, f"Worktree path missing: {wt.path}"
-        res = run_cmd(["git", "-C", str(wt.path), "pull"], capture=True)
+        res = run_cmd(["git", "-C", str(wt.path), "pull"], capture=True, timeout=NET_TIMEOUT)
         out = (res.stdout + "\n" + res.stderr).strip()
         if res.returncode == 0:
             return True, out or "Already up to date."
@@ -555,7 +698,7 @@ class WorktreeRepo:
         target = f"{self.remote}/{self.default_branch}" if self.remote else self.default_branch
         if wt.branch == self.default_branch and not self.remote:
             return False, f"Already on '{self.default_branch}'."
-        res = run_cmd(["git", "-C", str(wt.path), "merge", target], capture=True)
+        res = run_cmd(["git", "-C", str(wt.path), "merge", "--", target], capture=True)
         out = (res.stdout + "\n" + res.stderr).strip()
         if res.returncode == 0:
             return True, out or f"Merged {target} into {wt.branch}."
@@ -577,22 +720,40 @@ class WorktreeRepo:
             return True, out or "Committed successfully."
         return False, out or cmd_error(res)
 
-    def toggle_stage_file(self, wt: Worktree, xy: str, rel_file: str) -> Tuple[bool, str]:
+    def _has_head(self, wt_path: Path) -> bool:
+        return run_cmd(["git", "-C", str(wt_path), "rev-parse", "--verify", "HEAD"], capture=True).returncode == 0
+
+    def toggle_stage_file(
+        self,
+        wt: Worktree,
+        xy: str,
+        rel_file: str,
+        orig_file: str = "",
+    ) -> Tuple[bool, str]:
         if wt.is_anchor or not wt.path.exists():
             return False, "Invalid worktree."
-        # If staged (X not space and not '?'), unstage; otherwise stage
+        paths = [p for p in (rel_file, orig_file) if p]
         if len(xy) >= 1 and xy[0] not in {" ", "?"}:
-            res = run_cmd(["git", "-C", str(wt.path), "reset", "HEAD", "--", rel_file], capture=True)
+            if self._has_head(wt.path):
+                res = run_cmd(["git", "-C", str(wt.path), "reset", "HEAD", "--", *paths], capture=True)
+            else:
+                res = run_cmd(["git", "-C", str(wt.path), "rm", "--cached", "-f", "--", *paths], capture=True)
             action = "Unstaged"
         else:
-            res = run_cmd(["git", "-C", str(wt.path), "add", "--", rel_file], capture=True)
+            res = run_cmd(["git", "-C", str(wt.path), "add", "--", *paths], capture=True)
             action = "Staged"
         if res.returncode == 0:
             return True, f"{action} {rel_file}"
         return False, cmd_error(res)
 
-    def revert_file(self, wt: Worktree, xy: str, rel_file: str) -> Tuple[bool, str]:
-        """Revert/reset uncommitted changes for a single file (tracked or untracked)."""
+    def revert_file(
+        self,
+        wt: Worktree,
+        xy: str,
+        rel_file: str,
+        orig_file: str = "",
+    ) -> Tuple[bool, str]:
+        """Revert/reset uncommitted changes for a single file (tracked, renamed, or untracked)."""
         if wt.is_anchor or not wt.path.exists():
             return False, "Invalid worktree."
         target = wt.path / rel_file
@@ -606,15 +767,42 @@ class WorktreeRepo:
             except OSError as exc:
                 return False, f"Failed to remove '{rel_file}': {exc}"
 
+        has_head = self._has_head(wt.path)
+        paths = [p for p in (rel_file, orig_file) if p]
+
         # Unstage first if there are staged changes
         if len(xy) >= 1 and xy[0] not in {" ", "?"}:
-            unstage = run_cmd(["git", "-C", str(wt.path), "reset", "HEAD", "--", rel_file], capture=True)
+            if has_head:
+                unstage = run_cmd(["git", "-C", str(wt.path), "reset", "HEAD", "--", *paths], capture=True)
+            else:
+                unstage = run_cmd(["git", "-C", str(wt.path), "rm", "--cached", "-f", "--", *paths], capture=True)
             if unstage.returncode != 0:
                 return False, cmd_error(unstage)
 
-        # If file was newly added (not in HEAD), delete it from working tree
-        in_head = run_cmd(["git", "-C", str(wt.path), "cat-file", "-e", f"HEAD:{rel_file}"], capture=True)
-        if in_head.returncode != 0:
+        # Handle staged rename/copy: restore original path from HEAD and remove new path if not in HEAD
+        if orig_file and has_head:
+            restore_orig = run_cmd(["git", "-C", str(wt.path), "checkout", "HEAD", "--", orig_file], capture=True)
+            if restore_orig.returncode != 0:
+                return False, cmd_error(restore_orig)
+            in_head_new = run_cmd(["git", "-C", str(wt.path), "cat-file", "-e", f"HEAD:{rel_file}"], capture=True)
+            if in_head_new.returncode != 0:
+                try:
+                    if target.is_symlink() or target.is_file():
+                        target.unlink()
+                    elif target.is_dir():
+                        shutil.rmtree(target)
+                except OSError as exc:
+                    return False, f"Restored '{orig_file}' but failed to remove '{rel_file}': {exc}"
+            else:
+                run_cmd(["git", "-C", str(wt.path), "checkout", "HEAD", "--", rel_file], capture=True)
+            return True, f"Reverted rename '{orig_file}' → '{rel_file}'"
+
+        # If file is not in HEAD (newly added or unborn branch), delete from working tree
+        in_head = (
+            has_head
+            and run_cmd(["git", "-C", str(wt.path), "cat-file", "-e", f"HEAD:{rel_file}"], capture=True).returncode == 0
+        )
+        if not in_head:
             try:
                 if target.is_symlink() or target.is_file():
                     target.unlink()
@@ -630,7 +818,7 @@ class WorktreeRepo:
             return True, f"Reverted '{rel_file}' to HEAD"
         return False, cmd_error(res)
 
-    def file_diff(self, wt: Worktree, xy: str, rel_file: str) -> str:
+    def file_diff(self, wt: Worktree, xy: str, rel_file: str, orig_file: str = "") -> str:
         if wt.is_anchor or not wt.path.exists():
             return "(no diff available)"
         if xy == "??":
@@ -638,16 +826,26 @@ class WorktreeRepo:
             if fp.is_dir():
                 return f"(untracked directory: {rel_file})"
             try:
-                content = fp.read_text(errors="replace")
+                max_bytes = 65536
+                with fp.open("rb") as f:
+                    raw = f.read(max_bytes + 1)
+                if b"\x00" in raw[:8192]:
+                    return f"(binary untracked file: {rel_file})"
+                truncated = len(raw) > max_bytes
+                content = raw[:max_bytes].decode("utf-8", errors="replace")
                 lines = content.splitlines()[:200]
-                return "\n".join(f"+ {ln}" for ln in lines) or "(empty file)"
+                out = "\n".join(f"+ {ln}" for ln in lines) or "(empty file)"
+                if truncated or len(content.splitlines()) > 200:
+                    out += "\n… (truncated preview)"
+                return out
             except OSError as exc:
                 return f"(could not read file: {exc})"
+        paths = [p for p in (rel_file, orig_file) if p]
         parts: List[str] = []
-        staged = run_cmd(["git", "-C", str(wt.path), "diff", "--cached", "--", rel_file], capture=True)
+        staged = run_cmd(["git", "-C", str(wt.path), "diff", "--cached", "--", *paths], capture=True)
         if staged.stdout.strip():
             parts.append("=== Staged diff ===\n" + staged.stdout.strip())
-        unstaged = run_cmd(["git", "-C", str(wt.path), "diff", "--", rel_file], capture=True)
+        unstaged = run_cmd(["git", "-C", str(wt.path), "diff", "--", *paths], capture=True)
         if unstaged.stdout.strip():
             parts.append("=== Unstaged diff ===\n" + unstaged.stdout.strip())
         return "\n\n".join(parts) if parts else "(no textual diff)"
@@ -671,20 +869,27 @@ class WorktreeRepo:
                 if len(p) == 4:
                     recent_commits.append((p[0], p[1], p[2], p[3]))
 
-        changed_files: List[Tuple[str, str]] = []
+        changed_files: List[Tuple[str, str, str]] = []  # (xy, path, orig_path)
         if not wt.is_anchor and wt.path.exists():
             st = run_cmd(
-                ["git", "-C", str(wt.path), "status", "--porcelain", "--untracked-files=normal"],
+                ["git", "-C", str(wt.path), "status", "--porcelain=v1", "-z", "--untracked-files=normal"],
                 capture=True,
             )
             if st.returncode == 0:
-                for ln in st.stdout.splitlines():
-                    if len(ln) >= 4:
-                        xy = ln[:2]
-                        fname = ln[3:]
-                        if " -> " in fname:
-                            fname = fname.split(" -> ", 1)[1]
-                        changed_files.append((xy, fname))
+                tokens = st.stdout.split("\0")
+                i = 0
+                while i < len(tokens):
+                    entry = tokens[i]
+                    i += 1
+                    if len(entry) < 4:
+                        continue
+                    xy = entry[:2]
+                    fname = entry[3:]
+                    orig = ""
+                    if xy[0] in {"R", "C"} and i < len(tokens):
+                        orig = tokens[i]
+                        i += 1
+                    changed_files.append((xy, fname, orig))
 
         return {
             "commit": log_lines[0] if len(log_lines) > 0 else wt.head,
@@ -921,6 +1126,7 @@ class WorktreeRepo:
             ],
             cwd=cwd,
             capture=True,
+            timeout=NET_TIMEOUT,
         )
         if res.returncode != 0:
             err = (res.stderr or res.stdout or "").strip().splitlines()
@@ -968,10 +1174,12 @@ class WorktreeRepo:
                 "ls-remote",
                 "--exit-code",
                 "--heads",
+                "--",
                 self.remote,
                 f"refs/heads/{branch}",
             ],
             capture=True,
+            timeout=NET_TIMEOUT,
         )
         if res.returncode == 0:
             sha = res.stdout.split()[0][:10] if res.stdout.split() else "?"
@@ -980,84 +1188,71 @@ class WorktreeRepo:
             return "missing", f"Deleted / not found on {self.remote}"
         return "error", cmd_error(res).splitlines()[-1]
 
-    def inspect_details(self, wt: Worktree) -> Dict[str, object]:
-        log_res = run_cmd(
-            [
-                "git",
-                "-C",
-                str(wt.path if wt.path.exists() else self.anchor),
-                "log",
-                "-1",
-                "--format=%H%n%an%n%cr%n%s",
-                wt.head or "HEAD",
-            ],
-            capture=True,
-        )
-        log_lines = log_res.stdout.splitlines() if log_res.returncode == 0 else []
-        status_lines: List[str] = []
-        if not wt.is_anchor and wt.path.exists():
-            st = run_cmd(
-                ["git", "-C", str(wt.path), "status", "--short", "--untracked-files=normal"],
-                capture=True,
-            )
-            if st.returncode == 0:
-                status_lines = [ln for ln in st.stdout.splitlines() if ln][:12]
-        return {
-            "commit": log_lines[0] if len(log_lines) > 0 else wt.head,
-            "author": log_lines[1] if len(log_lines) > 1 else "-",
-            "date": log_lines[2] if len(log_lines) > 2 else wt.last_date or "-",
-            "subject": log_lines[3] if len(log_lines) > 3 else wt.last_subject or "-",
-            "status_lines": status_lines,
-        }
-
 
 def init_empty_project(root: Path, url: str, branch: str) -> Tuple[bool, str, Optional[Path]]:
+    url_err = validate_repo_url(url)
+    if url_err:
+        return False, url_err, None
+
     anchor = root / ".anchor"
-    clone = run_cmd(["git", "clone", "--no-checkout", url, str(anchor)], capture=True)
-    if clone.returncode != 0:
+    try:
+        clone = run_cmd(
+            ["git", "clone", "--no-checkout", "--", url.strip(), str(anchor)],
+            capture=True,
+            timeout=NET_TIMEOUT * 3,
+        )
+        if clone.returncode != 0:
+            shutil.rmtree(anchor, ignore_errors=True)
+            return False, f"Clone failed:\n{cmd_error(clone)}", None
+
+        git(anchor, ["switch", "--detach"])
+        fetch = git(anchor, ["fetch", "--all", "--prune", "--tags"], timeout=NET_TIMEOUT)
+        if fetch.returncode != 0:
+            shutil.rmtree(anchor, ignore_errors=True)
+            return False, f"Fetch failed:\n{cmd_error(fetch)}", None
+
+        remotes = [r.strip() for r in git(anchor, ["remote"]).stdout.splitlines() if r.strip()]
+        remote = "origin" if "origin" in remotes else (remotes[0] if remotes else "origin")
+
+        head_ref = git(
+            anchor,
+            ["symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"],
+        ).stdout.strip()
+        default_branch = head_ref.removeprefix(f"{remote}/") if head_ref else ""
+        if not default_branch:
+            for cand in ("main", "master"):
+                if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{cand}"]).returncode == 0:
+                    default_branch = cand
+                    break
+        default_branch = default_branch or "master"
+        chosen_branch = branch.strip() or default_branch
+
+        target, br_err = validate_branch_target(anchor, root, chosen_branch)
+        if br_err or target is None:
+            shutil.rmtree(anchor, ignore_errors=True)
+            return False, br_err or "Invalid initial branch name.", None
+
+        if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/heads/{chosen_branch}"]).returncode == 0:
+            res = git(anchor, ["worktree", "add", "--", str(target), chosen_branch])
+        elif git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{chosen_branch}"]).returncode == 0:
+            res = git(anchor, ["worktree", "add", "-b", chosen_branch, "--", str(target), f"{remote}/{chosen_branch}"])
+        else:
+            start = f"{remote}/{default_branch}"
+            res = git(anchor, ["worktree", "add", "-b", chosen_branch, "--", str(target), start])
+
+        if res.returncode != 0:
+            shutil.rmtree(anchor, ignore_errors=True)
+            return False, f"Worktree creation failed:\n{cmd_error(res)}", None
+
+        if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{chosen_branch}"]).returncode == 0:
+            git(target, ["branch", f"--set-upstream-to={remote}/{chosen_branch}", "--", chosen_branch])
+
+        (root / ".base").mkdir(exist_ok=True)
+        copy_base_files(target, root)
+        return True, f"Initialized {root.name} with worktree '{chosen_branch}'", anchor
+    except Exception as exc:
         shutil.rmtree(anchor, ignore_errors=True)
-        return False, f"Clone failed:\n{cmd_error(clone)}", None
-
-    git(anchor, ["switch", "--detach"])
-    fetch = git(anchor, ["fetch", "--all", "--prune", "--tags"])
-    if fetch.returncode != 0:
-        return False, f"Fetch failed:\n{cmd_error(fetch)}", None
-
-    remotes = [r.strip() for r in git(anchor, ["remote"]).stdout.splitlines() if r.strip()]
-    remote = "origin" if "origin" in remotes else (remotes[0] if remotes else "origin")
-
-    head_ref = git(
-        anchor,
-        ["symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"],
-    ).stdout.strip()
-    default_branch = head_ref.removeprefix(f"{remote}/") if head_ref else ""
-    if not default_branch:
-        for cand in ("main", "master"):
-            if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{cand}"]).returncode == 0:
-                default_branch = cand
-                break
-    default_branch = default_branch or "master"
-    chosen_branch = branch.strip() or default_branch
-    target = root / chosen_branch
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/heads/{chosen_branch}"]).returncode == 0:
-        res = git(anchor, ["worktree", "add", str(target), chosen_branch])
-    elif git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{chosen_branch}"]).returncode == 0:
-        res = git(anchor, ["worktree", "add", "-b", chosen_branch, str(target), f"{remote}/{chosen_branch}"])
-    else:
-        start = f"{remote}/{default_branch}"
-        res = git(anchor, ["worktree", "add", "-b", chosen_branch, str(target), start])
-
-    if res.returncode != 0:
-        return False, f"Worktree creation failed:\n{cmd_error(res)}", None
-
-    if git(anchor, ["show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{chosen_branch}"]).returncode == 0:
-        git(target, ["branch", "--set-upstream-to", f"{remote}/{chosen_branch}", chosen_branch])
-
-    (root / ".base").mkdir(exist_ok=True)
-    copy_base_files(target, root)
-    return True, f"Initialized {root.name} with worktree '{chosen_branch}'", anchor
+        return False, f"Initialization failed:\n{exc}", None
 
 
 # ---------------------------------------------------------------------------
@@ -1174,16 +1369,43 @@ def safe_addnstr(win, y: int, x: int, text: str, max_len: int, attr: int = 0) ->
         pass
 
 
+def char_width(ch: str) -> int:
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def display_width(text: str) -> int:
+    return sum(char_width(c) for c in text)
+
+
 def trunc(text: str, width: int, *, tail: bool = False) -> str:
     if width <= 0:
         return ""
-    if len(text) <= width:
+    if display_width(text) <= width:
         return text
     if width == 1:
         return "…"
+    budget = width - 1
     if tail:
-        return "…" + text[-(width - 1) :]
-    return text[: width - 1] + "…"
+        acc: List[str] = []
+        used = 0
+        for ch in reversed(text):
+            cw = char_width(ch)
+            if used + cw > budget:
+                break
+            acc.append(ch)
+            used += cw
+        return "…" + "".join(reversed(acc))
+    acc = []
+    used = 0
+    for ch in text:
+        cw = char_width(ch)
+        if used + cw > budget:
+            break
+        acc.append(ch)
+        used += cw
+    return "".join(acc) + "…"
 
 
 def wrap_lines(text: str, width: int) -> List[str]:
@@ -1287,6 +1509,7 @@ class WTManApp:
         self._detail_file_scroll = 0
         self._detail_live: Dict[str, str] = {"kind": "skip", "msg": ""}
         self._detail_pr: Dict[str, str] = {"kind": "skip", "msg": ""}
+        self._detail_req_id = 0
 
         # GitKraken-style Graph page state
         self.in_graph_view = False
@@ -1297,7 +1520,8 @@ class WTManApp:
         self._graph_scroll = 0
         self._graph_search = ""
         self._graph_search_mode = False
-        self._graph_stat_cache: Dict[str, List[str]] = {}
+        self._graph_stat_cache: "OrderedDict[str, List[str]]" = OrderedDict()
+        self._graph_stat_inflight: set = set()
 
         # Background startup fetch state
         self._bg_fetching = False
@@ -1326,9 +1550,13 @@ class WTManApp:
         self._bg_result = None
 
         def worker() -> None:
-            ok, msg = self.repo.fetch_all()
-            self._bg_result = (ok, msg)
-            self._bg_done = True
+            try:
+                ok, msg = self.repo.fetch_all()
+                self._bg_result = (ok, msg)
+            except Exception as exc:
+                self._bg_result = (False, f"Fetch error: {exc}")
+            finally:
+                self._bg_done = True
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1377,6 +1605,8 @@ class WTManApp:
             self._detail_file_scroll = 0
 
     def _start_detail_live_check(self, wt: Worktree) -> None:
+        self._detail_req_id += 1
+        req_id = self._detail_req_id
         if wt.detached or wt.is_anchor or not self.repo.remote:
             self._detail_live = {"kind": "skip", "msg": "N/A (detached / no remote)"}
             self._detail_pr = {"kind": "skip", "msg": "N/A"}
@@ -1387,13 +1617,19 @@ class WTManApp:
         branch = wt.branch
 
         def live_worker() -> None:
-            k, m = self.repo.live_remote_check(branch)
-            if self.detail_wt_path == target_path:
+            try:
+                k, m = self.repo.live_remote_check(branch)
+            except Exception as exc:
+                k, m = "error", str(exc)
+            if self.detail_wt_path == target_path and self._detail_req_id == req_id:
                 self._detail_live = {"kind": k, "msg": m}
 
         def pr_worker() -> None:
-            info = self.repo.open_pr_check(wt)
-            if self.detail_wt_path == target_path:
+            try:
+                info = self.repo.open_pr_check(wt)
+            except Exception as exc:
+                info = {"kind": "error", "msg": str(exc)}
+            if self.detail_wt_path == target_path and self._detail_req_id == req_id:
                 self._detail_pr = info
 
         threading.Thread(target=live_worker, daemon=True).start()
@@ -1822,7 +2058,7 @@ class WTManApp:
         right_w = max(24, w - left_w)
         right_x = left_w
 
-        files: List[Tuple[str, str]] = snap.get("changed_files", [])  # type: ignore[assignment]
+        files: List[Tuple[str, str, str]] = snap.get("changed_files", [])  # type: ignore[assignment]
         commits: List[Tuple[str, str, str, str]] = snap.get("recent_commits", [])  # type: ignore[assignment]
 
         # Left Box: Changed Files
@@ -1848,10 +2084,11 @@ class WTManApp:
                 fi = self._detail_file_scroll + row
                 if fi >= len(files):
                     break
-                xy, fname = files[fi]
+                xy, fname, orig = files[fi]
                 is_sel = fi == self._detail_file_idx
                 prefix = "▸ " if is_sel else "  "
-                line = f"{prefix}[{xy}] {fname}"
+                disp_name = f"{orig} → {fname}" if orig else fname
+                line = f"{prefix}[{xy}] {disp_name}"
                 if is_sel:
                     attr = curses.color_pair(C_SELECTED) | curses.A_BOLD
                     safe_addnstr(win, body_top + 1 + row, 1, trunc(line, left_w - 2).ljust(left_w - 2), left_w - 2, attr)
@@ -1929,6 +2166,24 @@ class WTManApp:
                 pos = cur
                 remaining -= 1
         self._graph_idx = pos
+
+    def _request_graph_stat(self, wt: Worktree, sha: str) -> None:
+        if sha in self._graph_stat_cache or sha in self._graph_stat_inflight:
+            return
+        self._graph_stat_inflight.add(sha)
+
+        def worker() -> None:
+            try:
+                lines = self.repo.commit_stat(wt, sha)
+            except Exception as exc:
+                lines = [f"Error loading commit stat: {exc}"]
+            self._graph_stat_cache[sha] = lines
+            self._graph_stat_cache.move_to_end(sha)
+            while len(self._graph_stat_cache) > 128:
+                self._graph_stat_cache.popitem(last=False)
+            self._graph_stat_inflight.discard(sha)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _load_graph(self) -> None:
         wt = self.current_worktree()
@@ -2147,10 +2402,18 @@ class WTManApp:
 
         sel_row = rows[self._graph_idx] if rows and self._graph_idx < len(rows) else None
         if sel_row and sel_row["sha"]:
-            sha = sel_row["sha"]
-            if sha not in self._graph_stat_cache:
-                self._graph_stat_cache[sha] = self.repo.commit_stat(wt, sha)
-            stat_lines = self._graph_stat_cache[sha]
+            sha = str(sel_row["sha"])
+            stat_lines = self._graph_stat_cache.get(sha)
+            if stat_lines is None:
+                self._request_graph_stat(wt, sha)
+                stat_lines = [
+                    sha,
+                    f"{sel_row.get('author', '')} ({sel_row.get('date', '')})",
+                    str(sel_row.get("subject", "")),
+                    f"{SPINNER[self._spin_idx % len(SPINNER)]} Loading diff stat…",
+                ]
+            else:
+                self._graph_stat_cache.move_to_end(sha)
             p_inner = max(1, preview_h - 2)
             for pi in range(p_inner):
                 if pi >= len(stat_lines):
@@ -3307,7 +3570,7 @@ class WTManApp:
                     self.detail_wt_path = None
                     return
 
-                files: List[Tuple[str, str]] = self._detail_snap.get("changed_files", [])  # type: ignore[assignment]
+                files: List[Tuple[str, str, str]] = self._detail_snap.get("changed_files", [])  # type: ignore[assignment]
 
                 # Back to main list
                 if key in (27, curses.KEY_F12, ord("q"), ord("Q"), curses.KEY_BACKSPACE, 127, 8):
@@ -3318,20 +3581,22 @@ class WTManApp:
                 elif key in (curses.KEY_DOWN, ord("j")) and files:
                     self._detail_file_idx = (self._detail_file_idx + 1) % len(files)
                 elif key == ord(" ") and files:
-                    xy, fname = files[self._detail_file_idx]
-                    ok, msg = self.repo.toggle_stage_file(wt, xy, fname)
+                    xy, fname, orig = files[self._detail_file_idx]
+                    ok, msg = self.repo.toggle_stage_file(wt, xy, fname, orig)
                     self.refresh_keep_selection()
                     self.set_toast(msg, error=not ok)
                 elif key in (10, 13) and files:
-                    xy, fname = files[self._detail_file_idx]
-                    diff_txt = self.repo.file_diff(wt, xy, fname)
-                    self.show_message_modal(f"Diff — {fname} [{xy}]", diff_txt, wide=True, colorize_diff=True)
+                    xy, fname, orig = files[self._detail_file_idx]
+                    diff_txt = self.repo.file_diff(wt, xy, fname, orig)
+                    disp = f"{orig} → {fname}" if orig else fname
+                    self.show_message_modal(f"Diff — {disp} [{xy}]", diff_txt, wide=True, colorize_diff=True)
                 elif key in (ord("d"), ord("D"), curses.KEY_DC) and files:
-                    xy, fname = files[self._detail_file_idx]
+                    xy, fname, orig = files[self._detail_file_idx]
+                    disp = f"{orig} → {fname}" if orig else fname
                     action_desc = (
                         f"Permanently DELETE untracked file/dir:\n  {fname}"
                         if xy == "??"
-                        else f"Discard all uncommitted (staged & unstaged) changes to:\n  {fname}  [{xy}]"
+                        else f"Discard all uncommitted (staged & unstaged) changes to:\n  {disp}  [{xy}]"
                     )
                     if self.show_confirm_modal(
                         "Revert File Changes?",
@@ -3341,7 +3606,7 @@ class WTManApp:
                         danger=True,
                         default_confirm=False,
                     ):
-                        ok, msg = self.repo.revert_file(wt, xy, fname)
+                        ok, msg = self.repo.revert_file(wt, xy, fname, orig)
                         self.refresh_keep_selection()
                         if ok:
                             self.set_toast(msg)
@@ -3372,8 +3637,6 @@ class WTManApp:
                     self.action_link()
                 elif key in (curses.KEY_F11, ord("s")):
                     self.action_shell()
-                elif key == ord("u"):
-                    self.action_upstream()
                 elif key in (ord("o"), ord("O")):
                     pr = self._detail_pr
                     if pr.get("kind") in {"open", "draft"}:
@@ -3411,6 +3674,8 @@ class WTManApp:
         scopes = ("branch+default", "branch", "all")
         try:
             while self.in_graph_view:
+                if self._graph_stat_inflight:
+                    self._spin_idx += 1
                 self.draw_graph()
                 curses.doupdate()
 
@@ -3706,6 +3971,7 @@ def bootstrap_in_curses(stdscr, start: Path, fetch_on_start: bool) -> int:
             def __init__(self, scr) -> None:
                 self.stdscr = scr
                 self.detail_wt_path = None
+                self.in_graph_view = False
 
             def draw_main(self) -> None:
                 self.stdscr.erase()
@@ -3763,6 +4029,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    if sys.version_info < (3, 9):
+        print(f"wtm requires Python 3.9+ (found {sys.version.split()[0]}).", file=sys.stderr)
+        return 1
+    if not shutil.which("git"):
+        print("Error: 'git' is required but was not found on PATH.", file=sys.stderr)
+        return 1
+
     args = parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("wtm is interactive; run it from a terminal.", file=sys.stderr)
